@@ -13,7 +13,10 @@ use super::tools::{
     WikiSearchParams,
 };
 use crate::search::bm25::{SearchFilters, SearchResult};
-use crate::search::hybrid::{diversify_by_session, parse_temporal_filter, SearchEngine};
+use crate::search::hybrid::{
+    diversify_by_session, parse_temporal_filter, reciprocal_rank_fusion, SearchEngine,
+    RRF_K,
+};
 use crate::store::db::Database;
 use crate::store::{SessionRepo, WikiVectorRepo};
 use crate::vault::Config;
@@ -98,7 +101,8 @@ impl SeCallMcpServer {
             }
         }
 
-        let mut all_results: Vec<SearchResult> = Vec::new();
+        let mut bm25_results: Vec<SearchResult> = Vec::new();
+        let mut vector_results: Vec<SearchResult> = Vec::new();
 
         for item in &params.queries {
             match item.query_type {
@@ -112,7 +116,7 @@ impl SeCallMcpServer {
                         self.search
                             .search_bm25(&db, &item.query, &base_filters, limit)?
                     };
-                    all_results.extend(results);
+                    bm25_results.extend(results);
                 }
                 QueryType::Semantic => match self.search.embed_query(&item.query).await {
                     Ok(Some(embedding)) => {
@@ -128,7 +132,7 @@ impl SeCallMcpServer {
                                 &base_filters,
                             )?
                         };
-                        all_results.extend(results);
+                        vector_results.extend(results);
                     }
                     Ok(None) => {
                         tracing::info!("vector search disabled (Ollama not available)");
@@ -145,15 +149,22 @@ impl SeCallMcpServer {
             .iter()
             .any(|q| matches!(q.query_type, QueryType::Keyword));
 
-        if !has_keyword && all_results.is_empty() {
+        if !has_keyword && bm25_results.is_empty() && vector_results.is_empty() {
             return Ok(serde_json::json!({ "results": [], "count": 0 }));
         }
 
-        all_results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // 2026-09-03 fix: BM25 score 는 최대값 정규화라 항상 1.0 에서 시작하고 vector score 는
+        // 코사인 원본(보통 0.5~0.7)이다. 척도가 다른 둘을 단순 concat + sort 하면 시맨틱
+        // 결과가 구조적으로 밀려 mixed query 에서 vector_score 가 전부 사라진다.
+        // CLI(SearchEngine::search)와 동일하게 RRF 로 융합한다.
+        let mut all_results: Vec<SearchResult> = if bm25_results.is_empty() {
+            vector_results
+        } else if vector_results.is_empty() {
+            bm25_results
+        } else {
+            reciprocal_rank_fusion(&bm25_results, &vector_results, RRF_K)
+        };
+
         let mut seen = std::collections::HashSet::new();
         all_results.retain(|r| seen.insert((r.session_id.clone(), r.turn_index)));
 
