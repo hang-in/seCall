@@ -24,10 +24,19 @@ impl SessionParser for ClaudeCodeParser {
     }
 
     fn parse(&self, path: &Path) -> crate::error::Result<Session> {
-        parse_claude_jsonl(path).map_err(|e| crate::error::SecallError::Parse {
-            path: path.to_string_lossy().into_owned(),
-            source: e,
-        })
+        self.parse_with_lineage(path).map(|(session, _)| session)
+    }
+
+    fn parse_with_lineage(
+        &self,
+        path: &Path,
+    ) -> crate::error::Result<(Session, Option<super::SessionFork>)> {
+        parse_with_fork(path)
+            .map(|(s, f)| (s, f.map(super::SessionFork::Claude)))
+            .map_err(|e| crate::error::SecallError::Parse {
+                path: path.to_string_lossy().into_owned(),
+                source: e,
+            })
     }
 
     fn agent_kind(&self) -> AgentKind {

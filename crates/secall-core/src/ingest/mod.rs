@@ -14,6 +14,13 @@ pub mod types;
 
 pub use types::{Action, AgentKind, Role, Session, TokenUsage, Turn};
 
+/// The source formats give different meanings to their branch boundaries.
+#[derive(Debug, Clone)]
+pub enum SessionFork {
+    Claude(claude::ClaudeFork),
+    Codex(codex::CodexFork),
+}
+
 /// P49: secall 이 Claude Code 를 invoke 해 세션 요약을 생성할 때 던지는 프롬프트
 /// prefix. 변경 시 wiki 등 생성 코드와 함께 갱신할 것.
 const SECALL_SUMMARY_PROMPT_PREFIX: &str =
@@ -36,6 +43,14 @@ pub trait SessionParser: Send + Sync {
 
     /// Parse the session file and return a Session
     fn parse(&self, path: &Path) -> crate::error::Result<Session>;
+
+    /// Include optional source lineage when ingesting a single transcript.
+    fn parse_with_lineage(
+        &self,
+        path: &Path,
+    ) -> crate::error::Result<(Session, Option<SessionFork>)> {
+        self.parse(path).map(|session| (session, None))
+    }
 
     /// The agent kind this parser handles
     fn agent_kind(&self) -> AgentKind;

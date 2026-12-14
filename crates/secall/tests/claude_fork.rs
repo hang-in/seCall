@@ -220,8 +220,9 @@ fn claude_lineage_survives_vault_reindex() {
     fs::write(&path, transcript(FORK)).unwrap();
     let (child, fork) = parse_with_fork(&path).unwrap();
     let vault = Vault::new(dir.path().to_owned());
+    let lineage = fork.clone().map(secall_core::ingest::SessionFork::Claude);
     let rel = vault
-        .write_session_with_fork(&child, chrono_tz::UTC, fork.as_ref())
+        .write_session_with_fork(&child, chrono_tz::UTC, lineage.as_ref())
         .unwrap();
     let md = fs::read_to_string(dir.path().join(&rel)).unwrap();
     let fm = parse_session_frontmatter(&md).unwrap();

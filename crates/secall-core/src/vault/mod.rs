@@ -135,7 +135,7 @@ impl Vault {
         &self,
         session: &Session,
         tz: chrono_tz::Tz,
-        fork: Option<&crate::ingest::claude::ClaudeFork>,
+        fork: Option<&crate::ingest::SessionFork>,
     ) -> Result<PathBuf> {
         let md_content = render_session_with_fork(session, tz, fork);
 

@@ -8,7 +8,7 @@ use secall_core::{
             detect_parser, find_claude_sessions, find_codex_sessions, find_gemini_sessions,
             find_sessions_for_cwd,
         },
-        AgentKind,
+        AgentKind, SessionFork,
     },
     jobs::ProgressSink,
     search::tokenizer::create_tokenizer,
@@ -689,15 +689,7 @@ fn ingest_path(
         }
     }
 
-    let parsed = if parser.agent_kind() == AgentKind::ClaudeCode {
-        secall_core::ingest::claude::parse_with_fork(session_path)
-    } else {
-        parser
-            .parse(session_path)
-            .map(|session| (session, None))
-            .map_err(Into::into)
-    };
-    match parsed {
+    match parser.parse_with_lineage(session_path) {
         Ok((session, fork)) => {
             let force = force || refresh_open.as_deref() == Some(session.id.as_str());
             ingest_single_session(
@@ -1026,7 +1018,7 @@ fn ingest_single_session(
     engine: &SearchEngine,
     vault: &Vault,
     mut session: secall_core::ingest::Session,
-    fork: Option<secall_core::ingest::claude::ClaudeFork>,
+    fork: Option<SessionFork>,
     format: &OutputFormat,
     min_turns: usize,
     force: bool,
@@ -1058,8 +1050,12 @@ fn ingest_single_session(
     }
 
     let fork = if session.agent == AgentKind::ClaudeCode {
-        match db.prepare_claude_fork(&mut session, fork) {
-            Ok(value) => value,
+        let incoming = match fork {
+            Some(SessionFork::Claude(fork)) => Some(fork),
+            _ => None,
+        };
+        match db.prepare_claude_fork(&mut session, incoming) {
+            Ok(value) => value.map(SessionFork::Claude),
             Err(e) => {
                 error_details.push(IngestError {
                     path: String::new(),
@@ -1072,7 +1068,7 @@ fn ingest_single_session(
             }
         }
     } else {
-        None
+        fork
     };
 
     // 세션 분류: 첫 번째 user turn의 내용 또는 project 이름을 규칙과 매칭
@@ -1177,7 +1173,7 @@ fn ingest_single_session(
     let bm25_result = db.with_transaction(|| {
         let stats = engine.index_session_bm25(db, &session)?;
         db.update_session_vault_path(&session.id, &vault_path_str)?;
-        if let Some(fork) = &fork {
+        if let Some(SessionFork::Claude(fork)) = &fork {
             if fork.child_id == session.id {
                 db.save_claude_fork(fork)?;
             }

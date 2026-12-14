@@ -9,6 +9,8 @@ use super::types::{Action, Role, Session};
 pub struct SessionFrontmatter {
     pub session_id: String,
     pub claude_fork: Option<super::claude::ClaudeFork>,
+    pub forked_from_id: Option<String>,
+    pub forked_from_ordinal_exclusive: Option<u64>,
     pub agent: String,
     pub model: Option<String>,
     pub project: Option<String>,
@@ -188,14 +190,14 @@ pub fn render_session(session: &Session, tz: chrono_tz::Tz) -> String {
 pub(crate) fn render_session_with_fork(
     session: &Session,
     tz: chrono_tz::Tz,
-    fork: Option<&super::claude::ClaudeFork>,
+    fork: Option<&super::SessionFork>,
 ) -> String {
     let mut out = String::new();
 
     // Frontmatter
     out.push_str("---\n");
     out.push_str("type: session\n");
-    if let Some(fork) = fork {
+    if let Some(super::SessionFork::Claude(fork)) = fork {
         // JSON flow mappings are valid YAML and escape scalar values.
         out.push_str(&format!(
             "claude_fork: {}\n",
@@ -213,6 +215,12 @@ pub(crate) fn render_session_with_fork(
         out.push_str(&format!("cwd: {}\n", yaml_scalar(&c.display().to_string())));
     }
     out.push_str(&format!("session_id: {}\n", yaml_scalar(&session.id)));
+    if let Some(super::SessionFork::Codex(fork)) = fork {
+        out.push_str(&format!("forked_from_id: {}\n", fork.parent_id));
+        if let Some(ordinal) = fork.ordinal_exclusive {
+            out.push_str(&format!("forked_from_ordinal_exclusive: {ordinal}\n"));
+        }
+    }
     out.push_str(&format!(
         "date: {}\n",
         session.start_time.with_timezone(&tz).format("%Y-%m-%d")
