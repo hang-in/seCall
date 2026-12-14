@@ -36,6 +36,23 @@ impl SessionParser for ClaudeCodeParser {
 }
 
 pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
+    Ok(parse_with_fork(path)?.0)
+}
+
+/// The raw parent ID and the branch that actually stores the shared turns can
+/// differ: a copied child can arrive on its own before the original file.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClaudeFork {
+    pub parent_id: String,
+    pub child_id: String,
+    pub anchor_uuid: String,
+    pub shared_turns: usize,
+    pub prefix_owner: String,
+}
+
+/// A renamed transcript is not a fork. Require a transition to the file UUID,
+/// linked to an event already seen in the inherited part of this same file.
+pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
 
@@ -58,6 +75,10 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
     // JSONL lines; count usage only the first time an id is seen.
     let mut seen_message_ids: HashSet<String> = HashSet::new();
 
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut fork: Option<ClaudeFork> = None;
+    let mut last_event = None;
+    let mut multiple_ancestors = false;
     let mut line_count = 0;
 
     for line in reader.lines() {
@@ -81,6 +102,58 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
             Some(t) => t,
             None => continue,
         };
+
+        // Non-turn records (notably system events) can be the branch anchor.
+        // Queue and UI metadata in between need not have a UUID at all.
+        if let (Some(parent), Some(id)) = (session_id.as_deref(), value["sessionId"].as_str()) {
+            let message = matches!(msg_type, "user" | "assistant") && value["isSidechain"] != true;
+            if message && id != stem && id != parent {
+                multiple_ancestors = true;
+            }
+            if message && fork.is_some() {
+                anyhow::ensure!(id == stem, "ambiguous Claude fork history");
+            }
+            if message
+                && id == stem
+                && stem != parent
+                && fork.is_none()
+                && uuid::Uuid::try_parse(stem).is_ok()
+                && uuid::Uuid::try_parse(parent).is_ok()
+            {
+                anyhow::ensure!(
+                    !multiple_ancestors,
+                    "nested Claude fork requires an explicit parent"
+                );
+                // Both files can share a date and project. The vault path uses
+                // the first eight characters of each session ID.
+                anyhow::ensure!(
+                    !stem[..8].eq_ignore_ascii_case(&parent[..8]),
+                    "Claude fork and parent share the same vault ID prefix"
+                );
+                let anchor = value["parentUuid"].as_str().unwrap_or("");
+                let event = value["uuid"].as_str().unwrap_or("");
+                anyhow::ensure!(
+                    !turns.is_empty()
+                        && last_event.as_deref() == Some(anchor)
+                        && event != anchor
+                        && uuid::Uuid::try_parse(event).is_ok()
+                        && uuid::Uuid::try_parse(anchor).is_ok(),
+                    "Claude session ID changed without a verifiable fork point"
+                );
+                fork = Some(ClaudeFork {
+                    parent_id: parent.into(),
+                    child_id: stem.into(),
+                    anchor_uuid: anchor.into(),
+                    shared_turns: turns.len(),
+                    prefix_owner: stem.into(),
+                });
+            }
+        }
+        if value["isSidechain"] != true {
+            if let Some(id) = value["uuid"].as_str() {
+                last_event = Some(id.to_owned());
+            }
+        }
 
         // Extract timestamp
         let ts = value["timestamp"]
@@ -131,6 +204,16 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
                                 let output = extract_tool_result_content(&item["content"]);
                                 let truncated = truncate_str(&output, TOOL_OUTPUT_MAX_CHARS);
 
+                                // A result across the split belongs to an inherited
+                                // action. Do not trim away that branch-specific data.
+                                if let (Some(f), Some((idx, _))) =
+                                    (&fork, pending_tool_uses.get(&tool_use_id))
+                                {
+                                    anyhow::ensure!(
+                                        *idx >= f.shared_turns,
+                                        "tool result crosses Claude fork point"
+                                    );
+                                }
                                 // Locate the owning action by tool_use_id
                                 if let Some((turn_idx, action_idx)) =
                                     pending_tool_uses.remove(&tool_use_id)
@@ -303,6 +386,13 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
         ));
     }
 
+    if let Some(branch) = &fork {
+        anyhow::ensure!(
+            turns.len() > branch.shared_turns,
+            "Claude fork has no local turns"
+        );
+        session_id = Some(branch.child_id.clone());
+    }
     let id = session_id
         .or_else(|| {
             // Derive from filename if not in content
@@ -320,22 +410,25 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
     let start_time = first_timestamp.unwrap_or_else(chrono::Utc::now);
     let end_time = last_timestamp;
 
-    Ok(Session {
-        id,
-        agent: AgentKind::ClaudeCode,
-        model,
-        project,
-        cwd,
-        git_branch,
-        host: Some(gethostname::gethostname().to_string_lossy().to_string()),
-        start_time,
-        end_time,
-        turns,
-        total_tokens,
-        session_type: "interactive".to_string(),
-        archived: false,
-        archived_at: None,
-    })
+    Ok((
+        Session {
+            id,
+            agent: AgentKind::ClaudeCode,
+            model,
+            project,
+            cwd,
+            git_branch,
+            host: Some(gethostname::gethostname().to_string_lossy().to_string()),
+            start_time,
+            end_time,
+            turns,
+            total_tokens,
+            session_type: "interactive".to_string(),
+            archived: false,
+            archived_at: None,
+        },
+        fork,
+    ))
 }
 
 fn extract_user_text(content: &Value) -> String {

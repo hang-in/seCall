@@ -12,7 +12,7 @@ pub use config::Config;
 pub use init::init_vault;
 
 use crate::ingest::{
-    markdown::{render_session, session_vault_path},
+    markdown::{render_session_with_fork, session_vault_path},
     Session,
 };
 
@@ -128,8 +128,16 @@ impl Vault {
     /// Write session markdown to vault and update index/log
     /// Returns the relative path of the written file (relative to vault root)
     pub fn write_session(&self, session: &Session, tz: chrono_tz::Tz) -> Result<PathBuf> {
-        // Render markdown
-        let md_content = render_session(session, tz);
+        self.write_session_with_fork(session, tz, None)
+    }
+
+    pub fn write_session_with_fork(
+        &self,
+        session: &Session,
+        tz: chrono_tz::Tz,
+        fork: Option<&crate::ingest::claude::ClaudeFork>,
+    ) -> Result<PathBuf> {
+        let md_content = render_session_with_fork(session, tz, fork);
 
         // Determine target path
         let rel_path = session_vault_path(session, tz);

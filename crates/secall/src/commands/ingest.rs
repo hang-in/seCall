@@ -617,6 +617,7 @@ fn ingest_path(
                         engine,
                         vault,
                         session,
+                        None,
                         format,
                         min_turns,
                         force,
@@ -647,6 +648,9 @@ fn ingest_path(
 
     // 1:1 파서: filename-stem 힌트로 빠른 중복 체크 (--force 시 스킵)
     // codex 는 `rollout-` prefix 를 벗긴 id 로 저장되므로 힌트도 정규화한다.
+    // Defer replacing an open session until its parsed ID and fork boundary
+    // have been checked. A filename hint alone is not proof of identity.
+    let mut refresh_open = None;
     if !force {
         let session_id_owned = fast_dedup_key(session_path);
         let session_id_hint = session_id_owned.as_str();
@@ -656,16 +660,7 @@ fn ingest_path(
                 // 오픈 세션(end_time IS NULL)이면 파일이 변경됐을 수 있으므로 재인제스트
                 match db.is_session_open(session_id_hint) {
                     Ok(true) => {
-                        // 기존 레코드 삭제 후 재인제스트
-                        if let Err(e) = db.delete_session_full(session_id_hint) {
-                            tracing::warn!(
-                                session = session_id_hint,
-                                "failed to delete open session: {}",
-                                e
-                            );
-                            *skipped += 1;
-                            return;
-                        }
+                        refresh_open = Some(session_id_hint.to_owned());
                         tracing::debug!(session = session_id_hint, "re-ingesting open session");
                     }
                     Ok(false) => {
@@ -694,8 +689,17 @@ fn ingest_path(
         }
     }
 
-    match parser.parse(session_path) {
-        Ok(session) => {
+    let parsed = if parser.agent_kind() == AgentKind::ClaudeCode {
+        secall_core::ingest::claude::parse_with_fork(session_path)
+    } else {
+        parser
+            .parse(session_path)
+            .map(|session| (session, None))
+            .map_err(Into::into)
+    };
+    match parsed {
+        Ok((session, fork)) => {
+            let force = force || refresh_open.as_deref() == Some(session.id.as_str());
             ingest_single_session(
                 config,
                 compiled_rules,
@@ -703,6 +707,7 @@ fn ingest_path(
                 engine,
                 vault,
                 session,
+                fork,
                 format,
                 min_turns,
                 force,
@@ -1021,6 +1026,7 @@ fn ingest_single_session(
     engine: &SearchEngine,
     vault: &Vault,
     mut session: secall_core::ingest::Session,
+    fork: Option<secall_core::ingest::claude::ClaudeFork>,
     format: &OutputFormat,
     min_turns: usize,
     force: bool,
@@ -1050,6 +1056,24 @@ fn ingest_single_session(
         *skipped_min_turns += 1;
         return;
     }
+
+    let fork = if session.agent == AgentKind::ClaudeCode {
+        match db.prepare_claude_fork(&mut session, fork) {
+            Ok(value) => value,
+            Err(e) => {
+                error_details.push(IngestError {
+                    path: String::new(),
+                    session_id: Some(session.id.clone()),
+                    phase: IngestPhase::DuplicateCheck,
+                    message: e.to_string(),
+                });
+                *errors += 1;
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // 세션 분류: 첫 번째 user turn의 내용 또는 project 이름을 규칙과 매칭
     {
@@ -1132,7 +1156,7 @@ fn ingest_single_session(
 
     // 1. vault 파일 쓰기
     let tz = config.timezone();
-    let rel_path = match vault.write_session(&session, tz) {
+    let rel_path = match vault.write_session_with_fork(&session, tz, fork.as_ref()) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(session = &session.id, error = %e, "vault write failed");
@@ -1153,6 +1177,11 @@ fn ingest_single_session(
     let bm25_result = db.with_transaction(|| {
         let stats = engine.index_session_bm25(db, &session)?;
         db.update_session_vault_path(&session.id, &vault_path_str)?;
+        if let Some(fork) = &fork {
+            if fork.child_id == session.id {
+                db.save_claude_fork(fork)?;
+            }
+        }
         Ok(stats)
     });
 

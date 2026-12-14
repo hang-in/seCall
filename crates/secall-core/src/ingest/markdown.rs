@@ -8,6 +8,7 @@ use super::types::{Action, Role, Session};
 #[serde(default)]
 pub struct SessionFrontmatter {
     pub session_id: String,
+    pub claude_fork: Option<super::claude::ClaudeFork>,
     pub agent: String,
     pub model: Option<String>,
     pub project: Option<String>,
@@ -181,11 +182,26 @@ const TOOL_OUTPUT_MAX_CHARS: usize = 500;
 
 /// Render a Session to Obsidian-compatible Markdown string
 pub fn render_session(session: &Session, tz: chrono_tz::Tz) -> String {
+    render_session_with_fork(session, tz, None)
+}
+
+pub(crate) fn render_session_with_fork(
+    session: &Session,
+    tz: chrono_tz::Tz,
+    fork: Option<&super::claude::ClaudeFork>,
+) -> String {
     let mut out = String::new();
 
     // Frontmatter
     out.push_str("---\n");
     out.push_str("type: session\n");
+    if let Some(fork) = fork {
+        // JSON flow mappings are valid YAML and escape scalar values.
+        out.push_str(&format!(
+            "claude_fork: {}\n",
+            serde_json::to_string(fork).expect("serializable Claude fork")
+        ));
+    }
     out.push_str(&format!("agent: {}\n", yaml_scalar(session.agent.as_str())));
     if let Some(m) = &session.model {
         out.push_str(&format!("model: {}\n", yaml_scalar(m)));

@@ -518,6 +518,12 @@ impl Database {
             ],
         )?;
 
+        if let Some(fork) = &fm.claude_fork {
+            if fm.agent == "claude-code" && fm.session_id == fork.child_id {
+                self.save_claude_fork(fork)?;
+            }
+        }
+
         // FTS 인덱싱 — 본문 전체를 하나의 청크로
         if !body_text.trim().is_empty() {
             self.conn().execute(
