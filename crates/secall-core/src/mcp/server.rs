@@ -56,6 +56,47 @@ where
     })
 }
 
+/// Shared fallback for CLI and MCP full reads. The vault's turn numbers
+/// start at one, including in the range named by the shared-context pointer.
+pub fn full_session_from_db(db: &Database, session_id: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+
+    // A parent ending at the split may have only the pointer and no local rows.
+    let mut buf = db
+        .conn()
+        .query_row(
+            "SELECT prefix_owner, shared_turns FROM claude_forks
+         WHERE prefix_owner <> ?1 AND
+           (child_id = ?1 OR (parent_id = ?1 AND prefix_owner = child_id))
+         ORDER BY shared_turns DESC, child_id LIMIT 1",
+            [session_id],
+            |row| {
+                Ok(crate::ingest::markdown::claude_context_note(
+                    row.get_ref(0)?.as_str()?,
+                    row.get(1)?,
+                ))
+            },
+        )
+        .optional()?
+        .unwrap_or_default();
+    let mut stmt = db.conn().prepare(
+        "SELECT turn_index, role, content FROM turns WHERE session_id = ?1 ORDER BY turn_index",
+    )?;
+    let mut rows = stmt.query([session_id])?;
+    while let Some(row) = rows.next()? {
+        let n = u64::from(row.get::<_, u32>(0)?) + 1;
+        let role = match row.get_ref(1)?.as_str()? {
+            "user" => "User",
+            "assistant" => "Assistant",
+            "system" => "System",
+            other => other,
+        };
+        let text = row.get_ref(2)?.as_str()?;
+        buf.push_str(&format!("## Turn {n} — {role}\n\n{text}\n\n"));
+    }
+    Ok((!buf.is_empty()).then_some(buf))
+}
+
 /// 공통 로직 메서드 — REST 핸들러와 MCP tool 모두에서 호출
 impl SeCallMcpServer {
     pub fn new(db: Arc<Mutex<Database>>, search: Arc<SearchEngine>, vault_path: PathBuf) -> Self {
@@ -276,30 +317,10 @@ impl SeCallMcpServer {
                 } else {
                     None
                 };
-                // vault 파일이 없으면 DB turns를 합쳐 fallback content 생성
-                let content = content.or_else(|| {
-                    let mut stmt = db
-                        .conn()
-                        .prepare(
-                            "SELECT role, content FROM turns WHERE session_id = ?1 ORDER BY turn_index",
-                        )
-                        .ok()?;
-                    let rows: Vec<(String, String)> = stmt
-                        .query_map(rusqlite::params![&session_id], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        })
-                        .ok()?
-                        .filter_map(|r| r.ok())
-                        .collect();
-                    if rows.is_empty() {
-                        return None;
-                    }
-                    let mut buf = String::new();
-                    for (role, text) in &rows {
-                        buf.push_str(&format!("## {}\n\n{}\n\n", role, text));
-                    }
-                    Some(buf)
-                });
+                let content = match content {
+                    Some(md) => Some(md),
+                    None => full_session_from_db(&db, &session_id)?,
+                };
                 if let Some(c) = content {
                     json_val["content"] = serde_json::Value::String(c);
                 }
@@ -1460,6 +1481,53 @@ mod tests {
             Arc::new(engine),
             std::path::PathBuf::from("/tmp/secall-test-vault"),
         )
+    }
+
+    #[test]
+    fn get_full_without_vault_points_to_shared_context_in_both_orders() {
+        use crate::ingest::markdown::SessionFrontmatter;
+        let mut server = make_server();
+        let dir = tempfile::tempdir().unwrap();
+        server.vault_path = dir.path().to_owned();
+        let parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let child = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        for id in [parent, child] {
+            let fm = SessionFrontmatter {
+                session_id: id.into(),
+                agent: "claude-code".into(),
+                ..Default::default()
+            };
+            server
+                .db
+                .lock()
+                .unwrap()
+                .insert_session_from_vault(&fm, "", "missing.md")
+                .unwrap();
+        }
+        for (owner, trimmed) in [(child, parent), (parent, child)] {
+            server
+                .db
+                .lock()
+                .unwrap()
+                .conn()
+                .execute(
+                    "INSERT OR REPLACE INTO claude_forks
+                 (child_id, parent_id, anchor_uuid, shared_turns, prefix_owner, shared_sha256)
+                 VALUES (?1, ?2, 'aaaaaaaa-cccc-4aaa-8aaa-aaaaaaaaaaaa', 2, ?3, ?4)",
+                    [child, parent, owner, &"a".repeat(64)],
+                )
+                .unwrap();
+            let result = server
+                .do_get(super::GetParams {
+                    id: trimmed.into(),
+                    full: Some(true),
+                })
+                .unwrap();
+            assert!(result["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("secall get {owner} --full")));
+        }
     }
 
     #[test]

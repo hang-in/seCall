@@ -333,6 +333,7 @@ mod tests {
             session_type: None,
             archived: None,
             archived_at: None,
+            ..Default::default()
         }
     }
 

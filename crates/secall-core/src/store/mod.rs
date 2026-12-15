@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+mod claude_forks;
 pub mod db;
 pub mod graph_repo;
 pub mod jobs_repo;
