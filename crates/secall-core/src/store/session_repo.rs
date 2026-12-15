@@ -156,9 +156,7 @@ impl SessionRepo for Database {
     }
 
     fn delete_session(&self, session_id: &str) -> crate::error::Result<()> {
-        self.conn()
-            .execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
-        Ok(())
+        self.delete_session_full(session_id)
     }
 
     fn get_session_meta(&self, session_id: &str) -> crate::error::Result<SessionMeta> {
@@ -336,9 +334,52 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    /// 세션과 관련된 모든 데이터를 삭제 (sessions, turns, turn_vectors).
-    /// `--force` 재수집 시 기존 데이터를 정리하는 데 사용.
+    /// An owner may be either the parent or a child that arrived first.
+    /// A lone child still has the entire transcript and can be deleted.
     pub fn delete_session_full(&self, session_id: &str) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        let in_use: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM claude_forks f WHERE f.prefix_owner = ?1
+                AND (f.child_id <> ?1 OR EXISTS (
+                    SELECT 1 FROM sessions s WHERE s.id = f.parent_id
+                ))
+            )",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        if in_use {
+            return Err(anyhow::anyhow!(
+                "cannot delete session {session_id}: another Claude branch needs its shared turns"
+            )
+            .into());
+        }
+        self.delete_session_rows(session_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Re-ingest can replace a verified owner only inside the same transaction
+    /// that restores its turns, FTS rows and fork metadata.
+    pub fn with_session_index<T>(
+        &self,
+        session_id: &str,
+        replace: bool,
+        index: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let tx = self.conn().unchecked_transaction()?;
+        if replace {
+            self.delete_session_rows(session_id)?;
+        }
+        let value = index()?;
+        if !self.session_exists(session_id)? {
+            return Err(SecallError::SessionNotFound(session_id.to_owned()));
+        }
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn delete_session_rows(&self, session_id: &str) -> Result<()> {
         self.delete_session_vectors(session_id)?;
         // 지식 그래프 노드/엣지 정리 (`session:{id}`) — DELETE 엔드포인트 및
         // `--force` 재수집에서 고아 그래프 데이터가 남지 않도록 함.
@@ -384,7 +425,10 @@ impl Database {
     pub fn count_zero_turn_sessions(&self) -> Result<usize> {
         let n: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM sessions s WHERE NOT EXISTS \
-             (SELECT 1 FROM turns t WHERE t.session_id = s.id)",
+             (SELECT 1 FROM turns t WHERE t.session_id = s.id)
+             AND NOT (s.turn_count = 0 AND EXISTS (
+                SELECT 1 FROM claude_forks f WHERE f.parent_id = s.id AND f.prefix_owner = f.child_id
+             ))",
             [],
             |r| r.get(0),
         )?;
@@ -469,6 +513,7 @@ impl Database {
         body_text: &str,
         vault_path: &str,
     ) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
         let archived_int: i64 = fm.archived.unwrap_or(false) as i64;
         let archived_at = fm.archived_at.clone();
 
@@ -525,13 +570,18 @@ impl Database {
         }
 
         // FTS 인덱싱 — 본문 전체를 하나의 청크로
-        if !body_text.trim().is_empty() {
+        let context_only = fm.turns == Some(0)
+            && fm.claude_fork.as_ref().is_some_and(|fork| {
+                fork.parent_id == fm.session_id && fork.prefix_owner != fm.session_id
+            });
+        if !context_only && !body_text.trim().is_empty() {
             self.conn().execute(
                 "INSERT INTO turns_fts(content, session_id, turn_id) VALUES (?1, ?2, 0)",
                 rusqlite::params![body_text, fm.session_id],
             )?;
         }
 
+        tx.commit()?;
         Ok(())
     }
 
@@ -1583,6 +1633,48 @@ mod tests {
                 .filter(|&a| a)
                 .map(|_| "2026-05-12T15:00:00Z".to_string()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn claude_prefix_owner_survives_delete_and_failed_replacement_in_both_orders() {
+        use crate::store::SessionRepo;
+        for (owner, dependent) in [("parent", "child"), ("child", "parent")] {
+            let db = Database::open_memory().unwrap();
+            for id in [owner, dependent] {
+                db.insert_session_from_vault(&make_fm(id, None), "shared", id)
+                    .unwrap();
+            }
+            db.save_claude_fork(&crate::ingest::claude::ClaudeFork {
+                parent_id: "parent".into(),
+                child_id: "child".into(),
+                anchor_uuid: "anchor".into(),
+                shared_turns: 1,
+                prefix_owner: owner.into(),
+                shared_sha256: "a".repeat(64),
+            })
+            .unwrap();
+            assert!(db.delete_session_full(owner).is_err());
+            assert!(db.delete_session(owner).is_err());
+            let failed: crate::error::Result<()> = db.with_session_index(owner, true, || {
+                assert!(!db.session_exists(owner)?);
+                Err(anyhow::anyhow!("injected index failure").into())
+            });
+            assert!(failed.is_err());
+            assert!(db.session_exists(owner).unwrap());
+            let intact: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM claude_forks WHERE prefix_owner=?1)
+                 AND EXISTS(SELECT 1 FROM turns_fts WHERE session_id=?1)",
+                    [owner],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(intact);
+            db.delete_session_full(dependent).unwrap();
+            db.delete_session_full(owner).unwrap();
+            assert!(!db.session_exists(owner).unwrap());
         }
     }
 

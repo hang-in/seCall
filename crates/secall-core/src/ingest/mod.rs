@@ -17,8 +17,17 @@ pub use types::{Action, AgentKind, Role, Session, TokenUsage, Turn};
 /// The source formats give different meanings to their branch boundaries.
 #[derive(Debug, Clone)]
 pub enum SessionFork {
-    Claude(claude::ClaudeFork),
+    Claude(claude::ClaudeSource),
     Codex(codex::CodexFork),
+}
+
+impl SessionFork {
+    pub fn claude_fork(&self) -> Option<&claude::ClaudeFork> {
+        match self {
+            Self::Claude(source) => source.fork.as_ref(),
+            Self::Codex(_) => None,
+        }
+    }
 }
 
 /// P49: secall 이 Claude Code 를 invoke 해 세션 요약을 생성할 때 던지는 프롬프트

@@ -291,14 +291,22 @@ impl SeCallMcpServer {
                         .ok()?
                         .filter_map(|r| r.ok())
                         .collect();
-                    if rows.is_empty() {
-                        return None;
-                    }
-                    let mut buf = String::new();
+                    // Either side can own the shared turns. A parent that ended
+                    // at the split can have a reference and no local rows.
+                    let mut buf = db.conn().query_row(
+                        "SELECT prefix_owner, shared_turns FROM claude_forks
+                         WHERE prefix_owner <> ?1 AND
+                           (child_id = ?1 OR (parent_id = ?1 AND prefix_owner = child_id))
+                         ORDER BY shared_turns DESC, child_id LIMIT 1",
+                        [&session_id],
+                        |row| Ok(crate::ingest::markdown::claude_context_note(
+                            row.get_ref(0)?.as_str()?, row.get(1)?,
+                        )),
+                    ).unwrap_or_default();
                     for (role, text) in &rows {
                         buf.push_str(&format!("## {}\n\n{}\n\n", role, text));
                     }
-                    Some(buf)
+                    (!buf.is_empty()).then_some(buf)
                 });
                 if let Some(c) = content {
                     json_val["content"] = serde_json::Value::String(c);
@@ -1460,6 +1468,53 @@ mod tests {
             Arc::new(engine),
             std::path::PathBuf::from("/tmp/secall-test-vault"),
         )
+    }
+
+    #[test]
+    fn get_full_without_vault_points_to_shared_context_in_both_orders() {
+        use crate::ingest::markdown::SessionFrontmatter;
+        let mut server = make_server();
+        let dir = tempfile::tempdir().unwrap();
+        server.vault_path = dir.path().to_owned();
+        let parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let child = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        for id in [parent, child] {
+            let fm = SessionFrontmatter {
+                session_id: id.into(),
+                agent: "claude-code".into(),
+                ..Default::default()
+            };
+            server
+                .db
+                .lock()
+                .unwrap()
+                .insert_session_from_vault(&fm, "", "missing.md")
+                .unwrap();
+        }
+        for (owner, trimmed) in [(child, parent), (parent, child)] {
+            server
+                .db
+                .lock()
+                .unwrap()
+                .conn()
+                .execute(
+                    "INSERT OR REPLACE INTO claude_forks
+                 (child_id, parent_id, anchor_uuid, shared_turns, prefix_owner, shared_sha256)
+                 VALUES (?1, ?2, 'aaaaaaaa-cccc-4aaa-8aaa-aaaaaaaaaaaa', 2, ?3, ?4)",
+                    [child, parent, owner, &"a".repeat(64)],
+                )
+                .unwrap();
+            let result = server
+                .do_get(super::GetParams {
+                    id: trimmed.into(),
+                    full: Some(true),
+                })
+                .unwrap();
+            assert!(result["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("secall get {owner} --full")));
+        }
     }
 
     #[test]

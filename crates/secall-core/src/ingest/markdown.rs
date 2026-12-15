@@ -197,7 +197,7 @@ pub(crate) fn render_session_with_fork(
     // Frontmatter
     out.push_str("---\n");
     out.push_str("type: session\n");
-    if let Some(super::SessionFork::Claude(fork)) = fork {
+    if let Some(fork) = fork.and_then(super::SessionFork::claude_fork) {
         // JSON flow mappings are valid YAML and escape scalar values.
         out.push_str(&format!(
             "claude_fork: {}\n",
@@ -310,6 +310,14 @@ pub(crate) fn render_session_with_fork(
         project, branch, time_summary
     ));
 
+    // Keep the pointer outside the turn headings so a vault repair does not
+    // mistake it for a user message or duplicate the inherited conversation.
+    if let Some(fork) = fork.and_then(super::SessionFork::claude_fork) {
+        if fork.prefix_owner != session.id {
+            out.push_str(&claude_context_note(&fork.prefix_owner, fork.shared_turns));
+        }
+    }
+
     // Turns
     //
     // P49: 같은 role 의 연속 turn 들은 h3 + role 명 생략으로 헤더 노이즈를 줄인다.
@@ -403,6 +411,15 @@ pub(crate) fn render_session_with_fork(
     }
 
     out
+}
+
+/// Shared by vault rendering and the MCP fallback when the note is unavailable.
+pub(crate) fn claude_context_note(owner: &str, turns: usize) -> String {
+    // Only render a copyable command for a valid ID, including after vault import.
+    if turns == 0 || uuid::Uuid::try_parse(owner).is_err() {
+        return String::new();
+    }
+    format!("> **공유 대화** · `secall get {owner} --full`에서 1번부터 {turns}번 턴까지 확인하세요.\n\n")
 }
 
 /// Generate the vault-relative path for a session file
@@ -699,6 +716,16 @@ mod tests {
             archived: false,
             archived_at: None,
         }
+    }
+
+    #[test]
+    fn claude_context_points_to_the_owner_without_creating_turns() {
+        let owner = "12345678-1234-4234-8234-123456789abc";
+        let md = claude_context_note(owner, 2);
+        assert!(md.contains(&format!("secall get {owner} --full")));
+        assert!(md.contains("1번부터 2번 턴까지"));
+        assert!(parse_session_turns(&md).unwrap().is_empty());
+        assert!(claude_context_note("not an id", 2).is_empty());
     }
 
     #[test]

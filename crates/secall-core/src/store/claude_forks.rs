@@ -4,21 +4,42 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
 
 use super::{Database, SessionRepo};
-use crate::ingest::{claude::ClaudeFork, AgentKind, Session, TokenUsage};
+use crate::ingest::{
+    claude::{ClaudeFork, ClaudeSource},
+    AgentKind, Session, TokenUsage,
+};
 
 impl Database {
+    /// Store raw transcript proofs only for a session that retains its prefix.
+    pub fn save_claude_source(&self, id: &str, source: &ClaudeSource) -> crate::error::Result<()> {
+        if let Some(fork) = &source.fork {
+            if fork.child_id == id {
+                self.save_claude_fork(fork)?;
+            }
+            if fork.prefix_owner != id {
+                return Ok(());
+            }
+        }
+        self.conn().execute(
+            "INSERT OR REPLACE INTO claude_sources(session_id, prefixes) VALUES (?1, ?2)",
+            params![id, source.prefixes.concat()],
+        )?;
+        Ok(())
+    }
+
     /// Called in the same transaction as BM25 indexing and on vault reindex.
     pub fn save_claude_fork(&self, fork: &ClaudeFork) -> crate::error::Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO claude_forks
-             (child_id, parent_id, anchor_uuid, shared_turns, prefix_owner)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (child_id, parent_id, anchor_uuid, shared_turns, prefix_owner, shared_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 fork.child_id,
                 fork.parent_id,
                 fork.anchor_uuid,
                 fork.shared_turns,
-                fork.prefix_owner
+                fork.prefix_owner,
+                fork.shared_sha256
             ],
         )?;
         Ok(())
@@ -28,7 +49,7 @@ impl Database {
     fn early_child(&self, parent: &str) -> rusqlite::Result<Option<ClaudeFork>> {
         self.conn()
             .query_row(
-                "SELECT child_id, anchor_uuid, shared_turns FROM claude_forks
+                "SELECT child_id, anchor_uuid, shared_turns, shared_sha256 FROM claude_forks
              WHERE parent_id = ?1 AND prefix_owner = child_id
              ORDER BY shared_turns DESC, child_id LIMIT 1",
                 [parent],
@@ -40,6 +61,7 @@ impl Database {
                         prefix_owner: child,
                         anchor_uuid: r.get(1)?,
                         shared_turns: r.get(2)?,
+                        shared_sha256: r.get(3)?,
                     })
                 },
             )
@@ -51,8 +73,9 @@ impl Database {
     pub fn prepare_claude_fork(
         &self,
         session: &mut Session,
-        incoming: Option<ClaudeFork>,
-    ) -> Result<Option<ClaudeFork>> {
+        source: &mut ClaudeSource,
+    ) -> Result<()> {
+        let incoming = source.fork.clone();
         // Replacing a closed owner (--force) must not silently invalidate
         // references held by already indexed continuations.
         let protected: Option<usize> = self.conn().query_row(
@@ -65,12 +88,12 @@ impl Database {
                 n > 0 && n <= session.turns.len(),
                 "Claude fork owner lost shared turns"
             );
-            self.verify_prefix(&session.id, &session.turns[..n])?;
+            self.verify_prefix(&session.id, &session.turns[..n], source)?;
         }
         let existing = self
             .conn()
             .query_row(
-                "SELECT parent_id, anchor_uuid, shared_turns, prefix_owner
+                "SELECT parent_id, anchor_uuid, shared_turns, prefix_owner, shared_sha256
              FROM claude_forks WHERE child_id = ?1",
                 [&session.id],
                 |r| {
@@ -80,6 +103,7 @@ impl Database {
                         anchor_uuid: r.get(1)?,
                         shared_turns: r.get(2)?,
                         prefix_owner: r.get(3)?,
+                        shared_sha256: r.get(4)?,
                     })
                 },
             )
@@ -103,7 +127,7 @@ impl Database {
             }
             None => match self.early_child(&session.id)? {
                 Some(f) => f,
-                None => return Ok(None),
+                None => return Ok(()),
             },
         };
 
@@ -113,12 +137,16 @@ impl Database {
         if fork.prefix_owner != session.id {
             let n = fork.shared_turns;
             ensure!(
-                n > 0 && n < session.turns.len(),
+                n > 0
+                    && (n < session.turns.len()
+                        || (n == session.turns.len() && session.id == fork.parent_id)),
                 "invalid Claude fork boundary"
             );
-            self.verify_prefix(&fork.prefix_owner, &session.turns[..n])?;
+            self.verify_prefix(&fork.prefix_owner, &session.turns[..n], source)?;
             session.turns.drain(..n);
-            session.start_time = session.turns[0].timestamp.unwrap_or(session.start_time);
+            if let Some(ts) = session.turns.first().and_then(|t| t.timestamp) {
+                session.start_time = ts;
+            }
             session.total_tokens = TokenUsage::default();
             for (idx, turn) in session.turns.iter_mut().enumerate() {
                 turn.index = idx as u32;
@@ -129,15 +157,52 @@ impl Database {
                 }
             }
         }
-        Ok(Some(fork))
+        source.fork = Some(fork);
+        Ok(())
     }
 
-    fn verify_prefix(&self, owner: &str, prefix: &[crate::ingest::Turn]) -> Result<()> {
+    fn verify_prefix(
+        &self,
+        owner: &str,
+        prefix: &[crate::ingest::Turn],
+        source: &ClaudeSource,
+    ) -> Result<()> {
         let meta = self.get_session_meta(owner)?;
         ensure!(
             meta.agent == AgentKind::ClaudeCode.as_str(),
             "fork owner is not Claude Code"
         );
+        let n = prefix.len();
+        let digest = source.digest(n)?;
+        let native = self
+            .conn()
+            .query_row(
+                "SELECT lower(hex(substr(prefixes, (?2-1)*32+1, 32)))
+             FROM claude_sources WHERE session_id = ?1",
+                params![owner, n],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(proof) = native {
+            ensure!(
+                proof == digest,
+                "Claude fork prefix differs from the original transcript"
+            );
+        } else {
+            // Markdown reindex can leave zero rows or lossy reconstructed
+            // turns. Only an exact previously verified boundary is usable.
+            let saved: bool = self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM claude_forks WHERE prefix_owner = ?1
+                   AND shared_turns = ?2 AND shared_sha256 = ?3)",
+                params![owner, n, digest],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                saved,
+                "unverified Claude fork prefix; re-ingest the original owner JSONL"
+            );
+            return Ok(());
+        }
         let mut stmt = self.conn().prepare(
             "SELECT turn_index, role, content, timestamp, thinking, tokens_in, tokens_out, tool_names
              FROM turns WHERE session_id = ?1 ORDER BY turn_index LIMIT ?2",

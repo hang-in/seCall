@@ -1049,27 +1049,19 @@ fn ingest_single_session(
         return;
     }
 
-    let fork = if session.agent == AgentKind::ClaudeCode {
-        let incoming = match fork {
-            Some(SessionFork::Claude(fork)) => Some(fork),
-            _ => None,
-        };
-        match db.prepare_claude_fork(&mut session, incoming) {
-            Ok(value) => value.map(SessionFork::Claude),
-            Err(e) => {
-                error_details.push(IngestError {
-                    path: String::new(),
-                    session_id: Some(session.id.clone()),
-                    phase: IngestPhase::DuplicateCheck,
-                    message: e.to_string(),
-                });
-                *errors += 1;
-                return;
-            }
+    let mut fork = fork;
+    if let Some(SessionFork::Claude(source)) = &mut fork {
+        if let Err(e) = db.prepare_claude_fork(&mut session, source) {
+            error_details.push(IngestError {
+                path: String::new(),
+                session_id: Some(session.id.clone()),
+                phase: IngestPhase::DuplicateCheck,
+                message: e.to_string(),
+            });
+            *errors += 1;
+            return;
         }
-    } else {
-        fork
-    };
+    }
 
     // 세션 분류: 첫 번째 user turn의 내용 또는 project 이름을 규칙과 매칭
     {
@@ -1089,7 +1081,7 @@ fn ingest_single_session(
 
     // 실제 session.id 기준 중복 체크 (--force 시 기존 데이터 삭제 후 재삽입)
     // compact 후 turn 수가 크게 증가한 경우 자동 재인제스트
-    match db.session_exists(&session.id) {
+    let replace = match db.session_exists(&session.id) {
         Ok(true) if !force => {
             // DB turn 수와 파싱된 turn 수 비교 — compact 이후 turn 누락 감지
             let db_turn_count = match db.count_turns_for_session(&session.id) {
@@ -1107,36 +1099,14 @@ fn ingest_single_session(
                     parsed_turns = session.turns.len(),
                     "re-ingesting session with significantly more turns"
                 );
-                if let Err(e) = db.delete_session_full(&session.id) {
-                    tracing::warn!(session = &session.id, error = %e, "failed to delete session for auto re-ingest");
-                    *errors += 1;
-                    return;
-                }
-                // 아래로 계속 진행하여 재인제스트
+                true
             } else {
                 *skipped += 1;
                 return;
             }
         }
-        Ok(true) => {
-            // --force: 기존 세션 데이터 삭제 (turns, vectors 포함)
-            if let Err(e) = db.delete_session_full(&session.id) {
-                tracing::warn!(session = &session.id, error = %e, "failed to delete existing session for --force");
-                error_details.push(IngestError {
-                    path: String::new(),
-                    session_id: Some(session.id.clone()),
-                    phase: IngestPhase::DuplicateCheck,
-                    message: e.to_string(),
-                });
-                *errors += 1;
-                return;
-            }
-            tracing::info!(
-                session = &session.id,
-                "deleted existing session for re-ingest"
-            );
-        }
-        Ok(false) => {}
+        Ok(true) => true,
+        Ok(false) => false,
         Err(e) => {
             tracing::warn!(session = &session.id, error = %e, "DB check failed, skipping");
             error_details.push(IngestError {
@@ -1148,11 +1118,11 @@ fn ingest_single_session(
             *errors += 1;
             return;
         }
-    }
+    };
 
-    // 1. vault 파일 쓰기
+    // Stage the vault output before touching the existing session.
     let tz = config.timezone();
-    let rel_path = match vault.write_session_with_fork(&session, tz, fork.as_ref()) {
+    let mut staged = match vault.stage_session_with_fork(&session, tz, fork.as_ref()) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(session = &session.id, error = %e, "vault write failed");
@@ -1167,16 +1137,19 @@ fn ingest_single_session(
         }
     };
 
+    let rel_path = staged.path().to_owned();
     let vault_path_str = rel_path.to_string_lossy().to_string();
 
-    // 2. BM25 인덱싱 + vault_path 저장 (트랜잭션)
-    let bm25_result = db.with_transaction(|| {
+    let mut phase = IngestPhase::Indexing;
+    let bm25_result = db.with_session_index(&session.id, replace, || {
         let stats = engine.index_session_bm25(db, &session)?;
         db.update_session_vault_path(&session.id, &vault_path_str)?;
-        if let Some(SessionFork::Claude(fork)) = &fork {
-            if fork.child_id == session.id {
-                db.save_claude_fork(fork)?;
-            }
+        if let Some(SessionFork::Claude(source)) = &fork {
+            db.save_claude_source(&session.id, source)?;
+        }
+        if let Err(e) = staged.publish() {
+            phase = IngestPhase::VaultWrite;
+            return Err(e.into());
         }
         Ok(stats)
     });
@@ -1185,13 +1158,13 @@ fn ingest_single_session(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(session = &session.id, error = %e, "indexing failed, rolling back");
-            if let Err(rm_err) = std::fs::remove_file(config.vault.path.join(&rel_path)) {
-                tracing::warn!(error = %rm_err, "failed to cleanup vault file");
+            if let Err(restore_err) = staged.rollback() {
+                tracing::warn!(error = %restore_err, "failed to restore vault file");
             }
             error_details.push(IngestError {
                 path: String::new(),
                 session_id: Some(session.id.clone()),
-                phase: IngestPhase::Indexing,
+                phase,
                 message: e.to_string(),
             });
             *errors += 1;
@@ -1199,6 +1172,7 @@ fn ingest_single_session(
         }
     };
 
+    drop(staged);
     let abs_path = config.vault.path.join(&rel_path);
     print_ingest_result(&session, &abs_path, &index_stats, format);
     *ingested += 1;

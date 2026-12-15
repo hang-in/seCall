@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use chrono::DateTime;
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::types::{Action, AgentKind, Role, Session, TokenUsage, Turn};
 use super::SessionParser;
@@ -32,7 +33,7 @@ impl SessionParser for ClaudeCodeParser {
         path: &Path,
     ) -> crate::error::Result<(Session, Option<super::SessionFork>)> {
         parse_with_fork(path)
-            .map(|(s, f)| (s, f.map(super::SessionFork::Claude)))
+            .map(|(s, f)| (s, Some(super::SessionFork::Claude(f))))
             .map_err(|e| crate::error::SecallError::Parse {
                 path: path.to_string_lossy().into_owned(),
                 source: e,
@@ -57,11 +58,30 @@ pub struct ClaudeFork {
     pub anchor_uuid: String,
     pub shared_turns: usize,
     pub prefix_owner: String,
+    pub shared_sha256: String,
+}
+
+/// An ordinary transcript can later become the owner of a fork. Keep a
+/// rolling SHA-256 at each possible boundary in SQLite, not in the note.
+#[derive(Clone, Debug)]
+pub struct ClaudeSource {
+    pub fork: Option<ClaudeFork>,
+    pub(crate) prefixes: Vec<[u8; 32]>,
+}
+
+impl ClaudeSource {
+    pub(crate) fn digest(&self, n: usize) -> Result<String> {
+        let digest = n
+            .checked_sub(1)
+            .and_then(|i| self.prefixes.get(i))
+            .ok_or_else(|| anyhow!("invalid Claude fork boundary"))?;
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
 }
 
 /// A renamed transcript is not a fork. Require a transition to the file UUID,
 /// linked to an event already seen in the inherited part of this same file.
-pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
+pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
 
@@ -86,6 +106,9 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
 
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut fork: Option<ClaudeFork> = None;
+    // Hash full tool blocks before input summarization or output truncation.
+    // Results may arrive out of order, so bind them to the owning turn.
+    let mut tools: HashMap<usize, Sha256> = HashMap::new();
     let mut last_event = None;
     let mut multiple_ancestors = false;
     let mut line_count = 0;
@@ -155,6 +178,7 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
                     anchor_uuid: anchor.into(),
                     shared_turns: turns.len(),
                     prefix_owner: stem.into(),
+                    shared_sha256: String::new(),
                 });
             }
         }
@@ -227,6 +251,10 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
                                 if let Some((turn_idx, action_idx)) =
                                     pending_tool_uses.remove(&tool_use_id)
                                 {
+                                    tools
+                                        .entry(turn_idx)
+                                        .or_default()
+                                        .update(serde_json::to_vec(item)?);
                                     if let Some(Action::ToolUse { output_summary, .. }) = turns
                                         .get_mut(turn_idx)
                                         .and_then(|turn| turn.actions.get_mut(action_idx))
@@ -334,6 +362,10 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
                                 }
                             }
                             Some("tool_use") => {
+                                tools
+                                    .entry(turn_index)
+                                    .or_default()
+                                    .update(serde_json::to_vec(item)?);
                                 let name = item["name"].as_str().unwrap_or("unknown").to_string();
                                 let tool_use_id = item["id"].as_str().unwrap_or("").to_string();
                                 let input_summary = summarize_tool_input(&name, &item["input"]);
@@ -419,6 +451,21 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
     let start_time = first_timestamp.unwrap_or_else(chrono::Utc::now);
     let end_time = last_timestamp;
 
+    let mut hash = Sha256::new();
+    let mut prefixes = Vec::with_capacity(turns.len());
+    for (i, turn) in turns.iter().enumerate() {
+        hash.update(serde_json::to_vec(turn)?);
+        hash.update(tools.remove(&i).unwrap_or_default().finalize());
+        prefixes.push(hash.clone().finalize().into());
+    }
+    let mut source = ClaudeSource {
+        fork: None,
+        prefixes,
+    };
+    if let Some(mut branch) = fork {
+        branch.shared_sha256 = source.digest(branch.shared_turns)?;
+        source.fork = Some(branch);
+    }
     Ok((
         Session {
             id,
@@ -436,7 +483,7 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, Option<ClaudeFork>)> {
             archived: false,
             archived_at: None,
         },
-        fork,
+        source,
     ))
 }
 

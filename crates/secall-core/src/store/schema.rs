@@ -7,7 +7,12 @@ CREATE TABLE IF NOT EXISTS claude_forks (
     parent_id TEXT NOT NULL,
     anchor_uuid TEXT NOT NULL,
     shared_turns INTEGER NOT NULL CHECK(shared_turns > 0),
-    prefix_owner TEXT NOT NULL
+    prefix_owner TEXT NOT NULL,
+    shared_sha256 TEXT NOT NULL CHECK(length(shared_sha256) = 64)
+);
+CREATE TABLE IF NOT EXISTS claude_sources (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    prefixes BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_claude_forks_parent ON claude_forks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_claude_forks_owner ON claude_forks(prefix_owner);

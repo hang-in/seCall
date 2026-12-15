@@ -1,6 +1,6 @@
 use std::{fs, path::Path, process::Command};
 
-use secall_core::store::Database;
+use secall_core::store::{Database, SessionRepo};
 use serde_json::{json, Value};
 
 const MAIN: &str = "11111111-1111-4111-8111-111111111111";
@@ -134,6 +134,12 @@ fn claude_fork_keeps_both_branches_and_indexes_the_shared_prefix_once() {
             }
         }
         let original = indexed_turns(root, order[0], true);
+        let db = Database::open(&root.join("index.sqlite")).unwrap();
+        let rel = db.get_session_vault_path(order[1]).unwrap().unwrap();
+        let note = fs::read_to_string(root.join("vault").join(rel)).unwrap();
+        assert!(note.contains(&format!("secall get {} --full", order[0])));
+        assert!(!note.contains("Choose a colour."));
+        drop(db);
         for force in [false, true] {
             for path in &paths {
                 ingest(root, path, force);
@@ -151,7 +157,7 @@ fn claude_fork_requires_a_linked_transition_and_accepts_system_anchors() {
     fs::write(&file, transcript(MAIN)).unwrap();
     let (renamed, fork) = parse_with_fork(&file).unwrap();
     assert_eq!(renamed.id, MAIN);
-    assert!(fork.is_none());
+    assert!(fork.fork.is_none());
 
     let mut lines: Vec<Value> = transcript(FORK)
         .lines()
@@ -179,33 +185,33 @@ fn claude_fork_requires_a_linked_transition_and_accepts_system_anchors() {
     write(&lines);
     let (session, fork) = parse_with_fork(&file).unwrap();
     assert_eq!(session.id, FORK);
-    let fork = fork.unwrap();
+    let fork = fork.fork.unwrap();
     assert_eq!(fork.anchor_uuid, event_id(7));
     assert_eq!(fork.shared_turns, 2);
 }
 
 #[test]
 fn changed_prefix_or_lineage_cannot_replace_an_indexed_branch() {
-    use secall_core::{ingest::claude::parse_with_fork, store::SessionRepo};
+    use secall_core::ingest::claude::parse_with_fork;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open_memory().unwrap();
     let path = dir.path().join(format!("{FORK}.jsonl"));
     fs::write(&path, transcript(FORK)).unwrap();
-    let (mut child, fork) = parse_with_fork(&path).unwrap();
-    let mut fork = db.prepare_claude_fork(&mut child, fork).unwrap().unwrap();
+    let (mut child, mut source) = parse_with_fork(&path).unwrap();
+    db.prepare_claude_fork(&mut child, &mut source).unwrap();
     db.insert_session(&child).unwrap();
     for turn in &child.turns {
         db.insert_turn(&child.id, turn).unwrap();
     }
-    db.save_claude_fork(&fork).unwrap();
-    assert!(db.prepare_claude_fork(&mut child, None).is_err());
+    db.save_claude_source(&child.id, &source).unwrap();
+    let mut missing = source.clone();
+    missing.fork = None;
+    assert!(db.prepare_claude_fork(&mut child, &mut missing).is_err());
     child.turns[0].content.push('!');
-    assert!(db
-        .prepare_claude_fork(&mut child, Some(fork.clone()))
-        .is_err());
+    assert!(db.prepare_claude_fork(&mut child, &mut source).is_err());
     child.turns[0].content.pop();
-    fork.anchor_uuid = event_id(99);
-    assert!(db.prepare_claude_fork(&mut child, Some(fork)).is_err());
+    source.fork.as_mut().unwrap().anchor_uuid = event_id(99);
+    assert!(db.prepare_claude_fork(&mut child, &mut source).is_err());
     assert_eq!(db.count_turns_for_session(FORK).unwrap(), 4);
 }
 
@@ -220,16 +226,33 @@ fn claude_lineage_survives_vault_reindex() {
     fs::write(&path, transcript(FORK)).unwrap();
     let (child, fork) = parse_with_fork(&path).unwrap();
     let vault = Vault::new(dir.path().to_owned());
-    let lineage = fork.clone().map(secall_core::ingest::SessionFork::Claude);
+    let lineage = Some(secall_core::ingest::SessionFork::Claude(fork.clone()));
     let rel = vault
         .write_session_with_fork(&child, chrono_tz::UTC, lineage.as_ref())
         .unwrap();
     let md = fs::read_to_string(dir.path().join(&rel)).unwrap();
-    let fm = parse_session_frontmatter(&md).unwrap();
-    assert_eq!(fm.claude_fork, fork);
+    let mut fm = parse_session_frontmatter(&md).unwrap();
+    assert_eq!(fm.claude_fork, fork.fork);
     let db = Database::open_memory().unwrap();
-    db.insert_session_from_vault(&fm, "", rel.to_str().unwrap())
+    fm.claude_fork.as_mut().unwrap().shared_turns = 0;
+    assert!(db
+        .insert_session_from_vault(&fm, "child", "invalid.md")
+        .is_err());
+    assert!(!db.session_exists(FORK).unwrap());
+    fm.claude_fork.as_mut().unwrap().shared_turns = 2;
+    db.insert_session_from_vault(&fm, "child", rel.to_str().unwrap())
         .unwrap();
+    fm.archived = Some(true);
+    fm.claude_fork.as_mut().unwrap().shared_turns = 0;
+    assert!(db
+        .insert_session_from_vault(&fm, "duplicate", "invalid.md")
+        .is_err());
+    assert!(!db.get_session_meta(FORK).unwrap().is_archived);
+    let hits: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM turns_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(hits, 1);
     let n: i64 = db
         .conn()
         .query_row(
@@ -240,4 +263,144 @@ fn claude_lineage_survives_vault_reindex() {
         )
         .unwrap();
     assert_eq!(n, 2);
+}
+
+#[test]
+fn shared_tools_must_match_even_beyond_the_preview() {
+    use secall_core::ingest::claude::parse_with_fork;
+    let dir = tempfile::tempdir().unwrap();
+    let parse =
+        |sid: &str, input: &str, result: &str| {
+            let path = dir.path().join(format!("{sid}.jsonl"));
+            let mut events: Vec<Value> = transcript(sid)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            events[1]["message"]["content"] = json!([{
+                "type":"tool_use", "id":"read-example", "name":"Read",
+                "input":{"file_path":"example.txt","offset":input}
+            }]);
+            events[2]["parentUuid"] = json!(event_id(7));
+            events.insert(2, json!({
+            "type":"user", "sessionId":MAIN, "uuid":event_id(7), "parentUuid":event_id(2),
+            "message":{"role":"user","content":[{"type":"tool_result",
+                "tool_use_id":"read-example","content":format!("{}{result}","x".repeat(1100))}]}
+        }));
+            fs::write(
+                &path,
+                events
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            parse_with_fork(&path).unwrap()
+        };
+    let db = Database::open_memory().unwrap();
+    let (parent, original) = parse(MAIN, "10", "red");
+    db.insert_session(&parent).unwrap();
+    for t in &parent.turns {
+        db.insert_turn(MAIN, t).unwrap();
+    }
+    db.save_claude_source(MAIN, &original).unwrap();
+    for (input, result) in [("20", "red"), ("10", "green")] {
+        let (mut child, mut source) = parse(FORK, input, result);
+        assert!(db.prepare_claude_fork(&mut child, &mut source).is_err());
+        assert_eq!(child.turns.len(), 4);
+        assert!(!db.session_exists(FORK).unwrap());
+    }
+    let (mut child, mut source) = parse(FORK, "10", "red");
+    db.prepare_claude_fork(&mut child, &mut source).unwrap();
+    assert_eq!(child.turns.len(), 2);
+}
+
+#[test]
+fn parent_with_no_local_turns_roundtrips_in_either_order() {
+    use secall_core::{
+        ingest::{
+            claude::parse_with_fork,
+            markdown::{extract_body_text, parse_session_frontmatter, parse_session_turns},
+            SessionFork,
+        },
+        vault::Vault,
+    };
+    for order in [[FORK, MAIN], [MAIN, FORK]] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_memory().unwrap();
+        let vault = Vault::new(dir.path().to_owned());
+        let parse = |sid: &str, changed: bool| {
+            let path = dir.path().join(format!("{sid}.jsonl"));
+            let mut text = transcript(sid);
+            if sid == MAIN {
+                text = text.lines().take(2).collect::<Vec<_>>().join("\n");
+            }
+            if changed {
+                text = text.replace("Which one?", "A different question.");
+            }
+            fs::write(&path, text).unwrap();
+            parse_with_fork(&path).unwrap()
+        };
+        let mut notes = Vec::new();
+        for sid in order {
+            let (mut session, mut source) = parse(sid, false);
+            db.prepare_claude_fork(&mut session, &mut source).unwrap();
+            db.insert_session(&session).unwrap();
+            for turn in &session.turns {
+                db.insert_turn(sid, turn).unwrap();
+            }
+            db.save_claude_source(sid, &source).unwrap();
+            let path = vault
+                .write_session_with_fork(
+                    &session,
+                    chrono_tz::UTC,
+                    Some(&SessionFork::Claude(source)),
+                )
+                .unwrap();
+            notes.push(fs::read_to_string(dir.path().join(path)).unwrap());
+        }
+        assert_eq!(
+            db.count_session_turns(MAIN).unwrap() + db.count_session_turns(FORK).unwrap(),
+            4
+        );
+        assert_eq!(db.count_zero_turn_sessions().unwrap(), 0);
+        assert_eq!(
+            db.count_session_turns(MAIN).unwrap(),
+            if order[0] == FORK { 0 } else { 2 }
+        );
+        for repair in [false, true] {
+            let restored = Database::open_memory().unwrap();
+            for note in notes.iter().rev() {
+                let fm = parse_session_frontmatter(note).unwrap();
+                restored
+                    .insert_session_from_vault(&fm, &extract_body_text(note), "test.md")
+                    .unwrap();
+                if repair {
+                    for turn in parse_session_turns(note).unwrap() {
+                        restored.insert_turn(&fm.session_id, &turn).unwrap();
+                    }
+                }
+            }
+            if order[0] == FORK {
+                let count: i64 = restored
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM turns_fts WHERE session_id=?1",
+                        [MAIN],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+            }
+            for sid in order {
+                let (mut bad, mut source) = parse(sid, true);
+                assert!(restored.prepare_claude_fork(&mut bad, &mut source).is_err());
+                let (mut good, mut source) = parse(sid, false);
+                restored
+                    .prepare_claude_fork(&mut good, &mut source)
+                    .unwrap();
+                assert_eq!(good.turns.len(), db.count_session_turns(sid).unwrap());
+            }
+        }
+    }
 }
