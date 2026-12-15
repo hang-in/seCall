@@ -11,9 +11,12 @@ CREATE TABLE IF NOT EXISTS claude_forks (
     shared_sha256 TEXT NOT NULL CHECK(length(shared_sha256) = 64)
 );
 CREATE TABLE IF NOT EXISTS claude_sources (
-    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-    prefixes BLOB NOT NULL
-);
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_count INTEGER NOT NULL,
+    anchor_uuid TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK(length(digest) = 32),
+    PRIMARY KEY (session_id, anchor_uuid)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_claude_forks_parent ON claude_forks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_claude_forks_owner ON claude_forks(prefix_owner);
 ";

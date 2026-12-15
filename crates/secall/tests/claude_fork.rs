@@ -76,6 +76,9 @@ fn indexed_turns(root: &Path, first: &str, both: bool) -> Vec<(String, i64, Stri
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    for (id, _, _) in &rows {
+        assert_eq!(db.get_session_meta(id).unwrap().session_type, "automated");
+    }
     let expected = if both { 6 } else { 4 };
     assert_eq!(rows.len(), expected, "{rows:?}");
     for (owner, text) in [
@@ -121,7 +124,14 @@ fn claude_fork_keeps_both_branches_and_indexes_the_shared_prefix_once() {
         fs::create_dir_all(&project).unwrap();
         fs::write(
             root.join("config.toml"),
-            "[search]\ntokenizer = \"lindera\"\n",
+            r#"[search]
+tokenizer = "lindera"
+[ingest.classification]
+default = "interactive"
+[[ingest.classification.rules]]
+pattern = "^Choose a colour"
+session_type = "automated"
+"#,
         )
         .unwrap();
 
@@ -368,6 +378,20 @@ fn parent_with_no_local_turns_roundtrips_in_either_order() {
             db.count_session_turns(MAIN).unwrap(),
             if order[0] == FORK { 0 } else { 2 }
         );
+        if order[0] == MAIN {
+            // Sync can discover the trimmed child before the owner's note.
+            let partial = Database::open_memory().unwrap();
+            let fm = parse_session_frontmatter(&notes[1]).unwrap();
+            partial
+                .insert_session_from_vault(&fm, &extract_body_text(&notes[1]), "child.md")
+                .unwrap();
+            assert!(!partial.session_exists(MAIN).unwrap());
+            let (mut bad, mut source) = parse(MAIN, true);
+            assert!(partial.prepare_claude_fork(&mut bad, &mut source).is_err());
+            let (mut good, mut source) = parse(MAIN, false);
+            partial.prepare_claude_fork(&mut good, &mut source).unwrap();
+            assert_eq!(good.turns.len(), 2);
+        }
         for repair in [false, true] {
             let restored = Database::open_memory().unwrap();
             for note in notes.iter().rev() {
@@ -403,4 +427,39 @@ fn parent_with_no_local_turns_roundtrips_in_either_order() {
             }
         }
     }
+}
+
+#[test]
+fn owner_cannot_be_deleted_between_fork_verification_and_commit() {
+    use secall_core::ingest::claude::parse_with_fork;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let first = Database::open(&path).unwrap();
+    let other = Database::open(&path).unwrap();
+    other
+        .conn()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let parse = |sid: &str| {
+        let path = dir.path().join(format!("{sid}.jsonl"));
+        fs::write(&path, transcript(sid)).unwrap();
+        parse_with_fork(&path).unwrap()
+    };
+    let (parent, original) = parse(MAIN);
+    first.insert_session(&parent).unwrap();
+    for t in &parent.turns {
+        first.insert_turn(MAIN, t).unwrap();
+    }
+    first.save_claude_source(MAIN, &original).unwrap();
+    let (mut child, mut source) = parse(FORK);
+    let tx = first.begin_session_index().unwrap();
+    first.prepare_claude_fork(&mut child, &mut source).unwrap();
+    assert!(other.delete_session_full(MAIN).is_err());
+    tx.finish(FORK, false, || {
+        first.insert_session(&child)?;
+        first.save_claude_source(FORK, &source)
+    })
+    .unwrap();
+    assert!(other.delete_session_full(MAIN).is_err());
+    assert!(other.session_exists(MAIN).unwrap());
 }

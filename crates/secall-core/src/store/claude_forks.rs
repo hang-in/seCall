@@ -20,10 +20,13 @@ impl Database {
                 return Ok(());
             }
         }
-        self.conn().execute(
-            "INSERT OR REPLACE INTO claude_sources(session_id, prefixes) VALUES (?1, ?2)",
-            params![id, source.prefixes.concat()],
+        let mut insert = self.conn().prepare(
+            "INSERT INTO claude_sources(session_id, turn_count, anchor_uuid, digest)
+             VALUES (?1, ?2, ?3, ?4)",
         )?;
+        for (n, uuid, digest) in &source.prefixes {
+            insert.execute(params![id, n, uuid, &digest[..]])?;
+        }
         Ok(())
     }
 
@@ -78,17 +81,25 @@ impl Database {
         let incoming = source.fork.clone();
         // Replacing a closed owner (--force) must not silently invalidate
         // references held by already indexed continuations.
-        let protected: Option<usize> = self.conn().query_row(
-            "SELECT MAX(shared_turns) FROM claude_forks WHERE prefix_owner = ?1",
-            [&session.id],
-            |r| r.get(0),
+        let mut protected = self.conn().prepare(
+            "SELECT DISTINCT shared_turns, anchor_uuid, shared_sha256
+             FROM claude_forks WHERE prefix_owner = ?1",
         )?;
-        if let Some(n) = protected {
+        let mut rows = protected.query([&session.id])?;
+        while let Some(row) = rows.next()? {
+            let n: usize = row.get(0)?;
+            let anchor = row.get_ref(1)?.as_str()?;
             ensure!(
-                n > 0 && n <= session.turns.len(),
-                "Claude fork owner lost shared turns"
+                n > 0
+                    && n <= session.turns.len()
+                    && source.digest_at(n, anchor)? == row.get_ref(2)?.as_str()?,
+                "Claude fork owner lost or changed shared turns"
             );
-            self.verify_prefix(&session.id, &session.turns[..n], source)?;
+            // A trimmed note can be restored before its missing owner. In
+            // that case all protected boundaries still have to match above.
+            if self.session_exists(&session.id)? {
+                self.verify_prefix(&session.id, &session.turns[..n], anchor, source)?;
+            }
         }
         let existing = self
             .conn()
@@ -142,7 +153,12 @@ impl Database {
                         || (n == session.turns.len() && session.id == fork.parent_id)),
                 "invalid Claude fork boundary"
             );
-            self.verify_prefix(&fork.prefix_owner, &session.turns[..n], source)?;
+            self.verify_prefix(
+                &fork.prefix_owner,
+                &session.turns[..n],
+                &fork.anchor_uuid,
+                source,
+            )?;
             session.turns.drain(..n);
             if let Some(ts) = session.turns.first().and_then(|t| t.timestamp) {
                 session.start_time = ts;
@@ -165,6 +181,7 @@ impl Database {
         &self,
         owner: &str,
         prefix: &[crate::ingest::Turn],
+        anchor: &str,
         source: &ClaudeSource,
     ) -> Result<()> {
         let meta = self.get_session_meta(owner)?;
@@ -173,13 +190,13 @@ impl Database {
             "fork owner is not Claude Code"
         );
         let n = prefix.len();
-        let digest = source.digest(n)?;
+        let digest = source.digest_at(n, anchor)?;
         let native = self
             .conn()
             .query_row(
-                "SELECT lower(hex(substr(prefixes, (?2-1)*32+1, 32)))
-             FROM claude_sources WHERE session_id = ?1",
-                params![owner, n],
+                "SELECT lower(hex(digest)) FROM claude_sources
+                 WHERE session_id = ?1 AND turn_count = ?2 AND anchor_uuid = ?3",
+                params![owner, n, anchor],
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
@@ -193,8 +210,9 @@ impl Database {
             // turns. Only an exact previously verified boundary is usable.
             let saved: bool = self.conn().query_row(
                 "SELECT EXISTS(SELECT 1 FROM claude_forks WHERE prefix_owner = ?1
-                   AND shared_turns = ?2 AND shared_sha256 = ?3)",
-                params![owner, n, digest],
+                   AND shared_turns = ?2 AND shared_sha256 = ?3 AND anchor_uuid = ?4)
+                   AND NOT EXISTS(SELECT 1 FROM claude_sources WHERE session_id = ?1)",
+                params![owner, n, digest, anchor],
                 |r| r.get(0),
             )?;
             ensure!(

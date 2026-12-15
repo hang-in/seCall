@@ -66,15 +66,16 @@ pub struct ClaudeFork {
 #[derive(Clone, Debug)]
 pub struct ClaudeSource {
     pub fork: Option<ClaudeFork>,
-    pub(crate) prefixes: Vec<[u8; 32]>,
+    pub(crate) prefixes: Vec<(usize, String, [u8; 32])>,
 }
 
 impl ClaudeSource {
-    pub(crate) fn digest(&self, n: usize) -> Result<String> {
-        let digest = n
-            .checked_sub(1)
-            .and_then(|i| self.prefixes.get(i))
-            .ok_or_else(|| anyhow!("invalid Claude fork boundary"))?;
+    pub(crate) fn digest_at(&self, n: usize, anchor_uuid: &str) -> Result<String> {
+        let (_, _, digest) = self
+            .prefixes
+            .iter()
+            .find(|(count, id, _)| *count == n && id == anchor_uuid)
+            .ok_or_else(|| anyhow!("unverified Claude fork anchor"))?;
         Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 }
@@ -110,6 +111,10 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
     // Results may arrive out of order, so bind them to the owning turn.
     let mut tools: HashMap<usize, Sha256> = HashMap::new();
     let mut last_event = None;
+    let mut chain = Sha256::new();
+    let mut prefixes: Vec<(usize, String, [u8; 32])> = Vec::new();
+    let mut seen_events = HashSet::new();
+    let mut ambiguous_events = HashSet::new();
     let mut multiple_ancestors = false;
     let mut line_count = 0;
 
@@ -182,12 +187,6 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
                 });
             }
         }
-        if value["isSidechain"] != true {
-            if let Some(id) = value["uuid"].as_str() {
-                last_event = Some(id.to_owned());
-            }
-        }
-
         // Extract timestamp
         let ts = value["timestamp"]
             .as_str()
@@ -264,45 +263,24 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
                                 }
                             }
                         }
-
-                        // A user message can carry BOTH tool_result blocks and
-                        // free-text blocks (e.g. the user typed something while the
-                        // tools were still resolving). Still surface that text as a
-                        // User turn instead of dropping it along with the results.
-                        let text = extract_user_text(content_val);
-                        if !text.is_empty() {
-                            turns.push(Turn {
-                                index: turns.len() as u32,
-                                role: Role::User,
-                                timestamp: ts,
-                                content: text,
-                                actions: Vec::new(),
-                                tokens: None,
-                                thinking: None,
-                                is_sidechain,
-                            });
-                        }
-                        continue;
                     }
                 }
 
-                // Regular user message
+                // A tool_result may also contain user text. A result with no
+                // text still participates in the event chain below.
                 let text = extract_user_text(content_val);
-                if text.is_empty() {
-                    continue;
+                if !text.is_empty() {
+                    turns.push(Turn {
+                        index: turns.len() as u32,
+                        role: Role::User,
+                        timestamp: ts,
+                        content: text,
+                        actions: Vec::new(),
+                        tokens: None,
+                        thinking: None,
+                        is_sidechain,
+                    });
                 }
-
-                let turn = Turn {
-                    index: turns.len() as u32,
-                    role: Role::User,
-                    timestamp: ts,
-                    content: text,
-                    actions: Vec::new(),
-                    tokens: None,
-                    thinking: None,
-                    is_sidechain,
-                };
-                turns.push(turn);
             }
 
             "assistant" => {
@@ -410,9 +388,23 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
                 turns.push(turn);
             }
 
-            // Skip non-conversation message types
-            "queue-operation" | "attachment" | "last-prompt" => continue,
-            _ => continue,
+            _ => {}
+        }
+
+        // Different event boundaries can have the same number of turns.
+        // Include links through the exact anchor, including system events
+        // and tool results, without folding later events into its proof.
+        if value["isSidechain"] != true {
+            if let Some(id) = value["uuid"].as_str() {
+                chain.update(serde_json::to_vec(&(msg_type, id, &value["parentUuid"]))?);
+                last_event = Some(id.to_owned());
+                if !seen_events.insert(id.to_owned()) {
+                    ambiguous_events.insert(id.to_owned());
+                }
+                if !turns.is_empty() && uuid::Uuid::try_parse(id).is_ok() {
+                    prefixes.push((turns.len(), id.to_owned(), chain.clone().finalize().into()));
+                }
+            }
         }
     }
 
@@ -451,19 +443,24 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
     let start_time = first_timestamp.unwrap_or_else(chrono::Utc::now);
     let end_time = last_timestamp;
 
+    // Compute the content digest after all tool results have been attached.
+    prefixes.retain(|(_, id, _)| !ambiguous_events.contains(id));
     let mut hash = Sha256::new();
-    let mut prefixes = Vec::with_capacity(turns.len());
-    for (i, turn) in turns.iter().enumerate() {
-        hash.update(serde_json::to_vec(turn)?);
-        hash.update(tools.remove(&i).unwrap_or_default().finalize());
-        prefixes.push(hash.clone().finalize().into());
+    let mut next = 0;
+    for (n, _, digest) in &mut prefixes {
+        while next < *n {
+            hash.update(serde_json::to_vec(&turns[next])?);
+            hash.update(tools.remove(&next).unwrap_or_default().finalize());
+            next += 1;
+        }
+        *digest = hash.clone().chain_update(*digest).finalize().into();
     }
     let mut source = ClaudeSource {
         fork: None,
         prefixes,
     };
     if let Some(mut branch) = fork {
-        branch.shared_sha256 = source.digest(branch.shared_turns)?;
+        branch.shared_sha256 = source.digest_at(branch.shared_turns, &branch.anchor_uuid)?;
         source.fork = Some(branch);
     }
     Ok((
@@ -600,6 +597,40 @@ mod tests {
             writeln!(f, "{}", line).unwrap();
         }
         f
+    }
+
+    #[test]
+    fn fork_proof_requires_the_same_event_path_through_the_exact_anchor() {
+        let user = "11111111-1111-4111-8111-111111111111";
+        let anchor = "22222222-2222-4222-8222-222222222222";
+        let other = "33333333-3333-4333-8333-333333333333";
+        let parse = |first: &str, parent: &str, last: &str| {
+            let f = write_jsonl(&[
+                &format!(
+                    r#"{{"type":"user","uuid":"{first}","message":{{"content":"same text"}}}}"#
+                ),
+                &format!(r#"{{"type":"system","uuid":"{anchor}","parentUuid":"{parent}"}}"#),
+                &format!(r#"{{"type":"system","uuid":"{last}","parentUuid":"{anchor}"}}"#),
+            ]);
+            parse_with_fork(f.path()).unwrap().1
+        };
+        let owner = parse(user, user, other);
+        let expected = owner.digest_at(1, anchor).unwrap();
+        assert_ne!(expected, owner.digest_at(1, user).unwrap());
+        assert_ne!(
+            expected,
+            parse(other, user, user).digest_at(1, anchor).unwrap()
+        );
+        assert_ne!(
+            expected,
+            parse(user, other, other).digest_at(1, anchor).unwrap()
+        );
+        assert_eq!(
+            expected,
+            parse(user, user, user).digest_at(1, anchor).unwrap()
+        );
+        assert!(parse(user, user, anchor).digest_at(1, anchor).is_err());
+        assert!(owner.digest_at(1, "").is_err());
     }
 
     #[test]

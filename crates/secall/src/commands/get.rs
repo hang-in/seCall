@@ -26,19 +26,9 @@ pub fn run(id: String, full: bool) -> Result<()> {
         println!("---");
         println!("{}", turn.content);
     } else if full {
-        // Read full MD file from vault
         let config = Config::load_or_default();
-        if let Some(vault_path) = &meta.vault_path {
-            let abs_path = config.vault.path.join(vault_path);
-            if abs_path.exists() {
-                let content = std::fs::read_to_string(&abs_path)?;
-                println!("{}", content);
-            } else {
-                println!("Vault file not found: {}", abs_path.display());
-            }
-        } else {
-            println!("No vault path stored for session: {}", session_id);
-        }
+        let path = meta.vault_path.as_ref().map(|p| config.vault.path.join(p));
+        println!("{}", full_content(&db, session_id, path.as_deref())?);
     } else {
         // Summary
         println!("Session: {}", session_id);
@@ -58,6 +48,24 @@ pub fn run(id: String, full: bool) -> Result<()> {
     Ok(())
 }
 
+fn full_content(db: &Database, id: &str, path: Option<&std::path::Path>) -> Result<String> {
+    let read_error = match path.map(std::fs::read_to_string) {
+        Some(Ok(md)) => return Ok(md),
+        Some(Err(e)) => Some(e),
+        None => None,
+    };
+    if let Some(md) = secall_core::mcp::server::full_session_from_db(db, id)? {
+        return Ok(md);
+    }
+    match (path, read_error) {
+        (Some(p), Some(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(format!("Vault file not found: {}", p.display()))
+        }
+        (_, Some(e)) => Err(e.into()),
+        _ => Ok(format!("No vault path stored for session: {id}")),
+    }
+}
+
 fn parse_id(id: &str) -> (&str, Option<u32>) {
     if let Some(colon_pos) = id.rfind(':') {
         if let Ok(n) = id[colon_pos + 1..].parse::<u32>() {
@@ -65,4 +73,36 @@ fn parse_id(id: &str) -> (&str, Option<u32>) {
         }
     }
     (id, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_prefers_vault_and_recovers_numbered_turns_when_missing() {
+        let db = Database::open_memory().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO sessions (id, agent, start_time, ingested_at)
+             VALUES ('owner', 'claude-code', '2026-01-01', '2026-01-01');
+             INSERT INTO turns (session_id, turn_index, role, content)
+             VALUES ('owner', 1, 'assistant', 'Second'), ('owner', 0, 'user', 'First');",
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owner.md");
+        for path in [Some(file.as_path()), None] {
+            let md = full_content(&db, "owner", path).unwrap();
+            assert_eq!(
+                md,
+                "## Turn 1 — User\n\nFirst\n\n## Turn 2 — Assistant\n\nSecond\n\n"
+            );
+        }
+        std::fs::write(&file, "Original vault note").unwrap();
+        assert_eq!(
+            full_content(&db, "owner", Some(&file)).unwrap(),
+            "Original vault note"
+        );
+    }
 }

@@ -15,6 +15,31 @@ pub type DailySessionRow = (
     String,
 );
 
+pub struct SessionIndex<'a> {
+    db: &'a Database,
+    tx: rusqlite::Transaction<'a>,
+}
+
+impl SessionIndex<'_> {
+    /// Only remove the previous rows once the replacement note is staged.
+    pub fn finish<T>(
+        self,
+        session_id: &str,
+        replace: bool,
+        index: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if replace {
+            self.db.delete_session_rows(session_id)?;
+        }
+        let value = index()?;
+        if !self.db.session_exists(session_id)? {
+            return Err(SecallError::SessionNotFound(session_id.to_owned()));
+        }
+        self.tx.commit()?;
+        Ok(value)
+    }
+}
+
 pub trait SessionRepo {
     fn insert_session(&self, session: &Session) -> Result<()>;
     fn update_session_vault_path(&self, session_id: &str, vault_path: &str) -> Result<()>;
@@ -359,24 +384,14 @@ impl Database {
         Ok(())
     }
 
-    /// Re-ingest can replace a verified owner only inside the same transaction
-    /// that restores its turns, FTS rows and fork metadata.
-    pub fn with_session_index<T>(
-        &self,
-        session_id: &str,
-        replace: bool,
-        index: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let tx = self.conn().unchecked_transaction()?;
-        if replace {
-            self.delete_session_rows(session_id)?;
-        }
-        let value = index()?;
-        if !self.session_exists(session_id)? {
-            return Err(SecallError::SessionNotFound(session_id.to_owned()));
-        }
-        tx.commit()?;
-        Ok(value)
+    /// Acquire the writer lock before checking the owner. All early returns
+    /// (including a skipped duplicate) roll back by dropping the guard.
+    pub fn begin_session_index(&self) -> Result<SessionIndex<'_>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        Ok(SessionIndex { db: self, tx })
     }
 
     fn delete_session_rows(&self, session_id: &str) -> Result<()> {
@@ -1656,10 +1671,11 @@ mod tests {
             .unwrap();
             assert!(db.delete_session_full(owner).is_err());
             assert!(db.delete_session(owner).is_err());
-            let failed: crate::error::Result<()> = db.with_session_index(owner, true, || {
-                assert!(!db.session_exists(owner)?);
-                Err(anyhow::anyhow!("injected index failure").into())
-            });
+            let failed: crate::error::Result<()> =
+                db.begin_session_index().unwrap().finish(owner, true, || {
+                    assert!(!db.session_exists(owner)?);
+                    Err(anyhow::anyhow!("injected index failure").into())
+                });
             assert!(failed.is_err());
             assert!(db.session_exists(owner).unwrap());
             let intact: bool = db

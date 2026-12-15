@@ -1049,20 +1049,6 @@ fn ingest_single_session(
         return;
     }
 
-    let mut fork = fork;
-    if let Some(SessionFork::Claude(source)) = &mut fork {
-        if let Err(e) = db.prepare_claude_fork(&mut session, source) {
-            error_details.push(IngestError {
-                path: String::new(),
-                session_id: Some(session.id.clone()),
-                phase: IngestPhase::DuplicateCheck,
-                message: e.to_string(),
-            });
-            *errors += 1;
-            return;
-        }
-    }
-
     // 세션 분류: 첫 번째 user turn의 내용 또는 project 이름을 규칙과 매칭
     {
         let first_user_content = session
@@ -1077,6 +1063,35 @@ fn ingest_single_session(
             session.project.as_deref(),
             &config.ingest.classification.default,
         );
+    }
+
+    // Branch identity and classification refer to the original transcript.
+    // Keep the owner stable from verification through publication and commit.
+    let index = match db.begin_session_index() {
+        Ok(index) => index,
+        Err(e) => {
+            error_details.push(IngestError {
+                path: String::new(),
+                session_id: Some(session.id.clone()),
+                phase: IngestPhase::Indexing,
+                message: e.to_string(),
+            });
+            *errors += 1;
+            return;
+        }
+    };
+    let mut fork = fork;
+    if let Some(SessionFork::Claude(source)) = &mut fork {
+        if let Err(e) = db.prepare_claude_fork(&mut session, source) {
+            error_details.push(IngestError {
+                path: String::new(),
+                session_id: Some(session.id.clone()),
+                phase: IngestPhase::DuplicateCheck,
+                message: e.to_string(),
+            });
+            *errors += 1;
+            return;
+        }
     }
 
     // 실제 session.id 기준 중복 체크 (--force 시 기존 데이터 삭제 후 재삽입)
@@ -1141,7 +1156,7 @@ fn ingest_single_session(
     let vault_path_str = rel_path.to_string_lossy().to_string();
 
     let mut phase = IngestPhase::Indexing;
-    let bm25_result = db.with_session_index(&session.id, replace, || {
+    let bm25_result = index.finish(&session.id, replace, || {
         let stats = engine.index_session_bm25(db, &session)?;
         db.update_session_vault_path(&session.id, &vault_path_str)?;
         if let Some(SessionFork::Claude(source)) = &fork {
