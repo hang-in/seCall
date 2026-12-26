@@ -12,7 +12,7 @@ pub use config::Config;
 pub use init::init_vault;
 
 use crate::ingest::{
-    markdown::{render_session, session_vault_path},
+    markdown::{render_session_with_fork, session_vault_path},
     Session,
 };
 
@@ -107,6 +107,101 @@ pub struct Vault {
     path: PathBuf,
 }
 
+/// Prepare the new note without replacing a vault file that is still indexed.
+/// Keep the old note until the database transaction has committed.
+pub struct StagedSession<'a> {
+    vault: &'a Vault,
+    session: &'a Session,
+    tz: chrono_tz::Tz,
+    relative: PathBuf,
+    pending: Option<tempfile::NamedTempFile>,
+    previous: Option<tempfile::NamedTempFile>,
+    journal: Option<JournalUndo>,
+}
+
+// index.md is rewritten; log.md only grows by one entry per publish.
+struct JournalUndo {
+    index: Option<Vec<u8>>,
+    log_append: Option<(Option<u64>, u64)>,
+}
+
+impl StagedSession<'_> {
+    pub fn path(&self) -> &Path {
+        &self.relative
+    }
+
+    pub fn publish(&mut self) -> Result<()> {
+        let target = self.vault.path.join(&self.relative);
+        let pending = self
+            .pending
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("session already published"))?;
+        if let Err(e) = pending.persist(target) {
+            self.pending = Some(e.file);
+            return Err(e.error.into());
+        }
+        let index = self.vault.path.join("index.md");
+        let log = self.vault.path.join("log.md");
+        let journal = self.journal.insert(JournalUndo {
+            index: index
+                .try_exists()?
+                .then(|| std::fs::read(&index))
+                .transpose()?,
+            log_append: None,
+        });
+        index::update_index(&self.vault.path, self.session, &self.relative, self.tz)?;
+        let before = log
+            .try_exists()?
+            .then(|| log.metadata())
+            .transpose()?
+            .map(|m| m.len());
+        let result = log::append_log(&self.vault.path, self.session, &self.relative, self.tz);
+        // A failed write_all can also leave a partial entry.
+        if let Ok(meta) = log.metadata() {
+            if meta.is_file() && Some(meta.len()) != before {
+                journal.log_append = Some((before, meta.len()));
+            }
+        }
+        result
+    }
+
+    pub fn rollback(self) -> Result<()> {
+        if self.pending.is_none() {
+            let target = self.vault.path.join(&self.relative);
+            if let Some(previous) = self.previous {
+                previous.persist(target)?;
+            } else {
+                std::fs::remove_file(target)?;
+            }
+        }
+        if let Some(journal) = self.journal {
+            let index = self.vault.path.join("index.md");
+            if let Some(bytes) = journal.index {
+                std::fs::write(index, bytes)?;
+            } else if index.try_exists()? {
+                std::fs::remove_file(index)?;
+            }
+            if let Some((before, after)) = journal.log_append {
+                let log = self.vault.path.join("log.md");
+                // Never truncate another writer's subsequent entries.
+                anyhow::ensure!(
+                    log.metadata()?.len() == after,
+                    "vault log changed since publish"
+                );
+                if let Some(len) = before {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(log)?
+                        .set_len(len)?;
+                } else {
+                    std::fs::remove_file(log)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Vault {
     pub fn new(path: PathBuf) -> Self {
         Vault { path }
@@ -128,28 +223,54 @@ impl Vault {
     /// Write session markdown to vault and update index/log
     /// Returns the relative path of the written file (relative to vault root)
     pub fn write_session(&self, session: &Session, tz: chrono_tz::Tz) -> Result<PathBuf> {
-        // Render markdown
-        let md_content = render_session(session, tz);
+        self.write_session_with_fork(session, tz, None)
+    }
 
-        // Determine target path
-        let rel_path = session_vault_path(session, tz);
-        let abs_path = self.path.join(&rel_path);
-
-        // Create parent directory
-        if let Some(parent) = abs_path.parent() {
-            std::fs::create_dir_all(parent)?;
+    pub fn write_session_with_fork(
+        &self,
+        session: &Session,
+        tz: chrono_tz::Tz,
+        fork: Option<&crate::ingest::SessionFork>,
+    ) -> Result<PathBuf> {
+        let mut staged = self.stage_session_with_fork(session, tz, fork)?;
+        if let Err(err) = staged.publish() {
+            staged.rollback()?;
+            return Err(err);
         }
+        Ok(staged.relative)
+    }
 
-        // Atomic write: write to temp then rename
-        let tmp_path = abs_path.with_extension("md.tmp");
-        std::fs::write(&tmp_path, &md_content)?;
-        std::fs::rename(&tmp_path, &abs_path)?;
-
-        // Update index and log
-        index::update_index(&self.path, session, &rel_path, tz)?;
-        log::append_log(&self.path, session, &rel_path, tz)?;
-
-        Ok(rel_path)
+    pub fn stage_session_with_fork<'a>(
+        &'a self,
+        session: &'a Session,
+        tz: chrono_tz::Tz,
+        fork: Option<&crate::ingest::SessionFork>,
+    ) -> Result<StagedSession<'a>> {
+        use std::io::Write;
+        let relative = session_vault_path(session, tz);
+        let target = self.path.join(&relative);
+        let dir = target
+            .parent()
+            .expect("session path has a parent directory");
+        std::fs::create_dir_all(dir)?;
+        let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+        pending.write_all(render_session_with_fork(session, tz, fork).as_bytes())?;
+        let previous = if target.try_exists()? {
+            let backup = tempfile::NamedTempFile::new_in(dir)?;
+            std::fs::copy(&target, backup.path())?;
+            Some(backup)
+        } else {
+            None
+        };
+        Ok(StagedSession {
+            vault: self,
+            session,
+            tz,
+            relative,
+            pending: Some(pending),
+            previous,
+            journal: None,
+        })
     }
 
     /// 기존 vault session markdown 의 frontmatter `archived` / `archived_at` 만 in-place 갱신.
@@ -357,6 +478,65 @@ mod tests {
         init_vault(dir.path()).unwrap();
         let content = std::fs::read_to_string(dir.path().join("wiki/overview.md")).unwrap();
         assert_eq!(content, "custom wiki content");
+    }
+
+    #[test]
+    fn failed_session_publish_keeps_previous_note_and_allows_retry() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::new(dir.path().to_owned());
+        let mut session = make_session();
+        let tz = chrono_tz::UTC;
+        let path = dir.path().join(vault.write_session(&session, tz).unwrap());
+        let original = std::fs::read(&path).unwrap();
+        session.turns[0].content = "updated".into();
+
+        // Force the index update to fail after the new note was published.
+        let index = dir.path().join("index.md");
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        assert!(vault.write_session(&session, tz).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir(index).unwrap();
+        vault.write_session(&session, tz).unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().contains("updated"));
+    }
+
+    #[test]
+    fn failed_log_append_restores_index_before_retry() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::new(dir.path().to_owned());
+        let session = make_session();
+        let tz = chrono_tz::UTC;
+        let index = dir.path().join("index.md");
+        let log = dir.path().join("log.md");
+        let original = "# Notes\n\n## Sessions\n\n- prior entry\n";
+        std::fs::write(&index, original).unwrap();
+        std::fs::create_dir(&log).unwrap();
+
+        assert!(vault.write_session(&session, tz).is_err());
+        assert!(!dir.path().join(session_vault_path(&session, tz)).exists());
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), original);
+        std::fs::remove_dir(&log).unwrap();
+        vault.write_session(&session, tz).unwrap();
+        let updated = std::fs::read_to_string(index).unwrap();
+        assert_eq!(updated.matches("claude-code_seCall_a1b2c3d4").count(), 1);
+        assert!(updated.contains("prior entry"));
+    }
+
+    #[test]
+    fn rollback_after_publish_restores_index_and_log() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::new(dir.path().to_owned());
+        let session = make_session();
+        let log = dir.path().join("log.md");
+        std::fs::write(&log, "prior entry\n").unwrap();
+        let mut staged = vault
+            .stage_session_with_fork(&session, chrono_tz::UTC, None)
+            .unwrap();
+        staged.publish().unwrap();
+        staged.rollback().unwrap();
+        assert!(!dir.path().join("index.md").exists());
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "prior entry\n");
     }
 
     #[test]
