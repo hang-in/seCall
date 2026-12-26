@@ -14,8 +14,7 @@ use super::tools::{
 };
 use crate::search::bm25::{SearchFilters, SearchResult};
 use crate::search::hybrid::{
-    diversify_by_session, parse_temporal_filter, reciprocal_rank_fusion, SearchEngine,
-    RRF_K,
+    diversify_by_session, parse_temporal_filter, reciprocal_rank_fusion, SearchEngine, RRF_K,
 };
 use crate::store::db::Database;
 use crate::store::{SessionRepo, WikiVectorRepo};
