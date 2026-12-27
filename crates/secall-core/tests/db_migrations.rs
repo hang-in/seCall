@@ -40,9 +40,15 @@ fn migrate_v8_to_v9() {
         )
         .expect("wiki_vectors exists");
 
-    // v8 → v9 → v10 → v11 마이그레이션 체인 — v11 이 벡터 L2 정규화(② dot-only)를
-    // 추가했으므로 Database::open 후 schema_version 은 최신값(11)이어야 한다.
-    // wiki_vectors 테이블은 v9 에서 도입된 후 유지된다.
-    assert_eq!(schema_version, "11");
+    // v9 wiki vectors and v12 Claude fork metadata both survive a v8 upgrade.
+    assert_eq!(
+        schema_version,
+        secall_core::store::schema::CURRENT_SCHEMA_VERSION.to_string()
+    );
     assert_eq!(wiki_vectors_exists, 1);
+    let count: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM claude_forks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }

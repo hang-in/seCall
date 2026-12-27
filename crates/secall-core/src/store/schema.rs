@@ -1,4 +1,25 @@
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+
+// The child may arrive before the parent. Only the child's existence is mandatory.
+pub const CREATE_CLAUDE_FORKS: &str = "
+CREATE TABLE IF NOT EXISTS claude_forks (
+    child_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    parent_id TEXT NOT NULL,
+    anchor_uuid TEXT NOT NULL,
+    shared_turns INTEGER NOT NULL CHECK(shared_turns > 0),
+    prefix_owner TEXT NOT NULL,
+    shared_sha256 TEXT NOT NULL CHECK(length(shared_sha256) = 64)
+);
+CREATE TABLE IF NOT EXISTS claude_sources (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_count INTEGER NOT NULL,
+    anchor_uuid TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK(length(digest) = 32),
+    PRIMARY KEY (session_id, anchor_uuid)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_claude_forks_parent ON claude_forks(parent_id);
+CREATE INDEX IF NOT EXISTS idx_claude_forks_owner ON claude_forks(prefix_owner);
+";
 
 pub const CREATE_SESSIONS: &str = "
 CREATE TABLE IF NOT EXISTS sessions (

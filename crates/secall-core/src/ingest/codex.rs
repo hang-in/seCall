@@ -11,6 +11,22 @@ use super::SessionParser;
 
 pub struct CodexParser;
 
+/// An explicit Codex parent reference. The boundary counts source events, not seCall turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodexFork {
+    pub parent_id: uuid::Uuid,
+    pub ordinal_exclusive: Option<u64>,
+}
+
+impl CodexParser {
+    pub fn parse_with_fork(path: &Path) -> crate::error::Result<(Session, Option<CodexFork>)> {
+        parse_codex_jsonl_with_fork(path).map_err(|source| crate::error::SecallError::Parse {
+            path: path.to_string_lossy().into_owned(),
+            source,
+        })
+    }
+}
+
 impl SessionParser for CodexParser {
     fn can_parse(&self, path: &Path) -> bool {
         let path_str = path.to_string_lossy();
@@ -19,10 +35,14 @@ impl SessionParser for CodexParser {
     }
 
     fn parse(&self, path: &Path) -> crate::error::Result<Session> {
-        parse_codex_jsonl(path).map_err(|e| crate::error::SecallError::Parse {
-            path: path.to_string_lossy().into_owned(),
-            source: e,
-        })
+        Self::parse_with_fork(path).map(|(session, _)| session)
+    }
+
+    fn parse_with_lineage(
+        &self,
+        path: &Path,
+    ) -> crate::error::Result<(Session, Option<super::SessionFork>)> {
+        Self::parse_with_fork(path).map(|(s, f)| (s, f.map(super::SessionFork::Codex)))
     }
 
     fn agent_kind(&self) -> AgentKind {
@@ -73,7 +93,30 @@ struct ResponsePayload {
     output: serde_json::Value,
 }
 
+// Parse optional lineage independently so an invalid reference cannot discard
+// the child's ID, timestamp or working directory.
+fn codex_fork(payload: &serde_json::Value) -> Option<CodexFork> {
+    let parent_id = uuid::Uuid::try_parse(payload.get("forked_from_id")?.as_str()?).ok()?;
+    let child_id = uuid::Uuid::try_parse(payload.get("id")?.as_str()?).ok()?;
+    if parent_id.is_nil() || parent_id == child_id {
+        return None;
+    }
+    if let Some(base) = payload.pointer("/history_base/thread_id") {
+        if uuid::Uuid::try_parse(base.as_str()?).ok()? != parent_id {
+            return None;
+        }
+    }
+    Some(CodexFork {
+        parent_id,
+        ordinal_exclusive: payload["forked_from_ordinal_exclusive"].as_u64(),
+    })
+}
+
 pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
+    parse_codex_jsonl_with_fork(path).map(|(session, _)| session)
+}
+
+fn parse_codex_jsonl_with_fork(path: &Path) -> Result<(Session, Option<CodexFork>)> {
     // Extract session ID from filename. Real codex files are named
     // `rollout-<timestamp>-<uuid>.jsonl` and the timestamp itself contains
     // hyphens (e.g. `2026-02-15T09-20-58`), so a bare `strip_prefix("rollout-")`
@@ -101,6 +144,7 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
 
     // session_meta에서 추출
     let mut meta_id: Option<String> = None;
+    let mut fork = None;
     let mut meta_timestamp: Option<DateTime<Utc>> = None;
     let mut meta_cwd: Option<String> = None;
 
@@ -118,7 +162,11 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
 
         match jl.line_type.as_str() {
             "session_meta" => {
+                let current_fork = codex_fork(&jl.payload);
                 if let Ok(meta) = serde_json::from_value::<SessionMeta>(jl.payload) {
+                    if current_fork.is_some() || meta_id.as_ref() != Some(&meta.id) {
+                        fork = current_fork;
+                    }
                     meta_id = Some(meta.id);
                     meta_cwd = meta.cwd;
                     meta_timestamp = meta
@@ -270,7 +318,7 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
     // start_time 우선순위: session_meta.timestamp > file mtime > Utc::now()
     let start_time = meta_timestamp.or(file_mtime).unwrap_or_else(Utc::now);
 
-    Ok(Session {
+    let session = Session {
         id: final_id,
         agent: AgentKind::Codex,
         model: None,
@@ -285,7 +333,8 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
         session_type: "interactive".to_string(),
         archived: false,
         archived_at: None,
-    })
+    };
+    Ok((session, fork))
 }
 
 /// Return the index of the assistant turn that the current codex response is
@@ -408,6 +457,57 @@ mod tests {
             writeln!(f, "{line}").unwrap();
         }
         f
+    }
+
+    #[test]
+    fn codex_fork_preserves_parent_and_raw_boundary_without_parent_file() {
+        use crate::ingest::markdown::{parse_session_frontmatter, parse_session_turns};
+        use crate::vault::Vault;
+
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","forked_from_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","forked_from_ordinal_exclusive":12345,"history_base":{"thread_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"child only"}}"#,
+        ]);
+        let (session, fork) = CodexParser.parse_with_lineage(f.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path().to_owned());
+        let path = vault
+            .write_session_with_fork(&session, chrono_tz::UTC, fork.as_ref())
+            .unwrap();
+        let md = std::fs::read_to_string(dir.path().join(path)).unwrap();
+        let meta = parse_session_frontmatter(&md).unwrap();
+        assert_eq!(meta.session_id, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        assert_eq!(
+            meta.forked_from_id.as_deref(),
+            Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        );
+        assert_eq!(meta.forked_from_ordinal_exclusive, Some(12345));
+        let turns = parse_session_turns(&md).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].content, "child only");
+    }
+
+    #[test]
+    fn codex_ignores_bad_fork_references_without_losing_child_metadata() {
+        let child = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let mut meta = serde_json::json!({"id": child, "forked_from_id": parent});
+        assert_eq!(codex_fork(&meta).unwrap().ordinal_exclusive, None);
+        meta["forked_from_ordinal_exclusive"] = serde_json::json!(-1);
+        assert_eq!(codex_fork(&meta).unwrap().ordinal_exclusive, None);
+        meta["history_base"] = serde_json::json!({"thread_id": child});
+        assert_eq!(codex_fork(&meta), None);
+        meta["forked_from_id"] = serde_json::json!(child);
+        assert_eq!(codex_fork(&meta), None);
+
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","cwd":"/work/demo","forked_from_id":123}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"child only"}}"#,
+        ]);
+        let (session, fork) = CodexParser::parse_with_fork(f.path()).unwrap();
+        assert_eq!(session.id, child);
+        assert_eq!(session.project.as_deref(), Some("demo"));
+        assert!(fork.is_none());
     }
 
     #[test]

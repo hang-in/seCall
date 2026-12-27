@@ -83,6 +83,14 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
 
+      # Cargo 1.100 nests OUT_DIR under build/<crate>/<hash>/out. ort-sys
+      # rc.10 walks up three levels and copies DLLs into examples/ and deps/.
+      - name: Prepare ort-sys DLL destinations
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'target/debug/build/examples', 'target/debug/build/deps' | Out-Null
+
       # P80: `--all-features` 제거. openvino / coreml feature 는 platform-
       # specific SDK 필요 + 빌드 시간 큼. default (web-ui) 만 검사로 충분.
       - name: cargo clippy

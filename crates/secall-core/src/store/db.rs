@@ -158,6 +158,10 @@ impl Database {
             // ② 벡터 dot-only 최적화: 기존 embedding 을 L2 정규화 (idempotent, 재실행 무해).
             self.normalize_existing_vectors()?;
         }
+        if current < 12 {
+            self.conn
+                .execute_batch(super::schema::CREATE_CLAUDE_FORKS)?;
+        }
         if current < CURRENT_SCHEMA_VERSION {
             self.conn.execute(
                 "INSERT OR REPLACE INTO config(key, value) VALUES ('schema_version', ?1)",

@@ -189,7 +189,7 @@ impl VectorIndexer {
         if valid_count == 0 && !pending_chunks.is_empty() {
             return Err(anyhow::anyhow!(
                 "session {} embedding completely failed: 0/{} chunks embedded",
-                &session.id,
+                session.id,
                 pending_chunks.len()
             ));
         }
@@ -403,12 +403,7 @@ pub fn passes_filters(meta: &SessionMeta, filters: &SearchFilters) -> bool {
             }
         }
     }
-    if !filters.exclude_session_types.is_empty()
-        && filters.exclude_session_types.contains(&meta.session_type)
-    {
-        return false;
-    }
-    true
+    !filters.exclude_session_types.contains(&meta.session_type)
 }
 
 /// Determine ORT session pool size: explicit config → RAM-based heuristic.
